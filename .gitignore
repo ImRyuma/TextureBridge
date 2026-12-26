@@ -1,0 +1,8 @@
+__pycache__/
+.venv/
+dist/
+*.spp
+*.sbsar
+*.tcraft
+*.tcmat
+*.tcmask

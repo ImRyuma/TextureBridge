@@ -1,0 +1,5 @@
+h5py
+numpy
+imagecodecs
+pywebview; sys_platform == "win32" and platform_machine != "ARM64"
+pywebview[qt]; sys_platform == "linux" or platform_machine == "ARM64"

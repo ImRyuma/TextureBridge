@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>TextureBridge</title>
+  <path fill="#14181d" d="M0 0H64V64H0Z"/>
+  <g stroke="#14181d" stroke-width="2.5">
+    <path fill="#93a0b0" d="M32 29L59 43L32 57L5 43Z"/>
+    <path fill="#bc957f" d="M32 18L59 32L32 46L5 32Z"/>
+    <path fill="#e58a4e" d="M32 7L59 21L32 35L5 21Z"/>
+  </g>
+</svg>

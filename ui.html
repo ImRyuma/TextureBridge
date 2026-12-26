@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>TextureBridge</title>
+<style>
+:root { --bg:#0d0f11; --panel:#121517; --raised:#171b1f; --line:#2a2d33; --text:#e9ebee; --dim:#8d949e; --button:#1a1e29;
+  --accent:#e58a4e; --deep:#ae5419; --good:#6fbf8b; --warn:#d9b25a; --info:#6fa8dc; --bad:#e06c6c; }
+html { color-scheme:dark; }
+* { box-sizing:border-box; border-radius:0; }
+[hidden] { display:none !important; }
+body { margin:0; height:100vh; display:flex; flex-direction:column; background:var(--bg); color:var(--text);
+  font:13px/1.5 Figtree, Inter, "Segoe UI Variable Text", "Segoe UI", sans-serif; user-select:none; }
+button, select, input[type=number] { font:inherit; color:var(--text); background:var(--button); border:1px solid var(--line); padding:7px 14px; }
+button { font-weight:600; cursor:pointer; }
+button:hover:not(:disabled) { border-color:#4a5060; background:#222838; }
+button.main { background:var(--deep); border-color:var(--accent); }
+.side > button.main { position:sticky; bottom:0; flex:none; }
+button.main:hover:not(:disabled) { background:#c2622a; }
+button:disabled { opacity:.4; cursor:default; }
+:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+input[type=checkbox], input[type=radio], input[type=range] { accent-color:var(--accent); }
+header { display:flex; align-items:center; gap:14px; height:52px; padding:0 18px; border-bottom:1px solid var(--line); background:var(--panel); }
+header h1 { margin:0; font-size:15px; font-weight:400; color:var(--dim); } header h1 b { color:var(--text); }
+header .file { margin-left:auto; color:var(--dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.mark { width:28px; height:28px; }
+main { flex:1; min-height:0; }
+footer { height:28px; display:flex; align-items:center; gap:24px; padding:0 18px; border-top:1px solid var(--line); background:var(--panel);
+  color:var(--dim); font-size:10.5px; letter-spacing:.08em; text-transform:uppercase; }
+h2 { font-size:22px; margin:0 0 6px; } h3 { font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:var(--dim); margin:0 0 10px; }
+p { margin:0 0 10px; } .dim { color:var(--dim); }
+.center { height:100%; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:16px; padding:30px; text-align:center; }
+.drop { border:1px dashed #434956; background:var(--panel); padding:44px 60px; }
+.drop.over { border-color:var(--accent); background:var(--raised); }
+.cards { display:grid; grid-template-columns:1fr 1fr; gap:14px; max-width:820px; text-align:left; }
+.card { background:var(--panel); border:1px solid var(--line); padding:16px; }
+.split { display:grid; grid-template-columns:250px 1fr 320px; height:100%; }
+.split > * { overflow:auto; padding:16px; min-width:0; } .split > * + * { border-left:1px solid var(--line); }
+.side { background:var(--panel); display:flex; flex-direction:column; gap:20px; }
+.side label { display:flex; gap:8px; align-items:center; margin-bottom:8px; } .side select { width:100%; }
+.path { color:var(--dim); overflow-wrap:anywhere; margin-bottom:8px; user-select:text; }
+.set > .row:first-child { background:var(--raised); font-weight:700; margin-top:10px; }
+.row { display:flex; align-items:center; gap:8px; min-height:30px; padding:0 8px; border:1px solid transparent; border-bottom-color:#1b1f23; cursor:pointer; }
+.row:hover { background:var(--raised); } .row.picked { border-color:var(--accent); background:var(--raised); }
+.row.off .name { color:#5c636d; text-decoration:line-through; }
+.row .name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; background:none; border:0; padding:4px 0; text-align:left; font-weight:inherit; }
+.row.effect .name { color:var(--dim); }
+.chip { font-size:10.5px; font-weight:600; padding:1px 7px; border:1px solid; white-space:nowrap; }
+.editable { color:var(--good); } .pixels { color:var(--warn); } .test { color:var(--info); } .skipped { color:#737a85; } .bad { color:var(--bad); }
+.legend div { display:flex; gap:8px; align-items:baseline; margin-bottom:6px; } .legend .chip { min-width:78px; text-align:center; }
+.change { display:grid; gap:8px; margin:0 0 14px; } .change div { border:1px solid var(--line); padding:9px 11px; background:var(--raised); }
+.change small { display:block; color:var(--dim); font-size:10.5px; letter-spacing:.06em; text-transform:uppercase; }
+fieldset { border:1px solid var(--line); margin:0 0 14px; padding:8px 12px; } fieldset label { display:block; padding:3px 0; }
+progress { width:min(520px, 80vw); height:6px; appearance:none; }
+progress::-webkit-progress-bar { background:var(--line); } progress::-webkit-progress-value { background:var(--accent); }
+progress:indeterminate { background:linear-gradient(90deg, var(--line) 35%, var(--accent) 50%, var(--line) 65%) 0 / 200% 100%; animation:slide 1.6s linear infinite; }
+progress:indeterminate::-webkit-progress-bar { background:none; }
+@keyframes slide { from { background-position:100% 0 } to { background-position:-100% 0 } }
+.list { text-align:left; max-width:760px; max-height:38vh; overflow:auto; background:var(--panel); border:1px solid var(--line); padding:12px 16px; user-select:text; }
+.param { display:grid; grid-template-columns:210px 1fr 74px; gap:12px; align-items:center; min-height:34px; border-bottom:1px solid #1b1f23; }
+.param input[type=number] { padding:3px 6px; width:100%; } .param .many { display:flex; gap:6px; } .param.changed span { color:var(--accent); }
+.graph { display:block; width:100%; text-align:left; margin-bottom:8px; } .graph.picked { border-color:var(--accent); }
+.buttons { display:flex; gap:10px; flex-wrap:wrap; justify-content:center; }
+dialog { background:var(--panel); color:var(--text); border:1px solid var(--accent); max-width:460px; padding:20px; }
+dialog::backdrop { background:rgb(0 0 0 / .6); } dialog button { margin-top:8px; }
+</style>
+</head>
+<body>
+<header>
+  <img class="mark" src="logo.svg" alt="">
+  <h1><b>Texture</b>Bridge</h1>
+  <div class="file" id="file"></div>
+  <button id="other" data-t="other" hidden></button>
+  <select id="language" data-label="language"></select>
+</header>
+
+<main id="home"><div class="center">
+  <div class="drop" id="drop">
+    <h2 data-t="drop"></h2>
+    <p class="dim" data-t="dropHint"></p>
+    <button class="main" id="choose" data-t="choose"></button>
+  </div>
+  <div class="cards">
+    <div class="card"><h3 data-t="sppTitle"></h3><span data-t="sppText"></span></div>
+    <div class="card"><h3 data-t="sbsarTitle"></h3><span data-t="sbsarText"></span></div>
+  </div>
+  <p class="dim" data-t="safe"></p>
+</div></main>
+
+<main id="busy" hidden><div class="center" role="status">
+  <h2 id="busyTitle"></h2><progress id="bar"></progress><p class="dim" id="busyText"></p>
+  <button id="cancel" data-t="cancel" hidden></button>
+</div></main>
+
+<main id="project" hidden><div class="split">
+  <div class="side">
+    <div><h3 data-t="summary"></h3><div class="legend" id="summary"></div></div>
+    <div><h3 data-t="method"></h3>
+      <label><input type="radio" name="method" id="noPainter" checked> <span data-t="noPainter"></span></label>
+      <label><input type="radio" name="method" id="withPainter"> <span data-t="withPainter"></span></label>
+      <p class="dim" id="methodText"></p>
+    </div>
+    <div><h3 data-t="options"></h3>
+      <label><input type="checkbox" id="keepEffects" checked> <span data-t="keepEffects"></span></label>
+      <label><input type="checkbox" id="meshMaps" checked> <span data-t="meshMaps"></span></label>
+      <select id="meshMapSize" data-label="meshMaps"><option>4096</option><option selected>2048</option><option>1024</option><option>512</option></select>
+    </div>
+    <div><h3 data-t="saveIn"></h3><div class="path folder"></div><button class="pickFolder" data-t="changeFolder"></button></div>
+    <button class="main" id="convertProject" data-t="convert"></button>
+  </div>
+  <div id="tree"></div>
+  <div class="side" id="detail" aria-live="polite"></div>
+</div></main>
+
+<main id="substance" hidden><div class="split">
+  <div class="side">
+    <div><h3 data-t="contents"></h3><div id="graphs"></div></div>
+    <div id="sizeBox"><h3 data-t="imageSize"></h3><select id="size" data-label="imageSize"><option>1024</option><option selected>2048</option><option>4096</option></select></div>
+    <div><h3 data-t="saveIn"></h3><div class="path folder"></div><button class="pickFolder" data-t="changeFolder"></button></div>
+    <button class="main" id="convertGraph" data-t="convert"></button>
+  </div>
+  <div id="parameters"></div>
+  <div class="side" id="graphDetail" aria-live="polite"></div>
+</div></main>
+
+<main id="done" hidden><div class="center">
+  <h2 id="doneTitle"></h2><p class="path" id="donePath"></p>
+  <div class="list" id="doneList"></div>
+  <div class="buttons"><button class="main" id="openTc" data-t="openTc"></button><button id="reveal" data-t="reveal"></button><button id="back" data-t="back"></button></div>
+</div></main>
+
+<footer><span id="status"></span><span data-t="never"></span></footer>
+<dialog id="message"><p id="messageText"></p><form method="dialog"><button class="main">OK</button></form></dialog>
+
+<script>
+const $ = id => document.getElementById(id)
+const el = (tag, props = {}, ...children) => { const e = Object.assign(document.createElement(tag), props); e.append(...children.filter(c => c != null)); return e }
+const FATES = ['editable', 'test', 'pixels', 'skipped']
+// What each kind of layer becomes, its text is under the name of the kind and the name + "T"
+const KINDS = { folder: 'editable', light: 'editable', color: 'editable', image: 'editable', paint: 'pixels', texture: 'pixels', merged: 'pixels' }
+const ERRORS = ['CANCELLED', 'UNKNOWN_FILE', 'NEEDS_THE_MESH', 'NOT_A_CURVE']
+let languages, words
+const t = (key, values = {}) => words[key].replace(/\{(\w+)\}/g, (_, name) => values[name])
+const explain = message => ERRORS.includes(message) ? t(message)
+  : /already running/.test(message) ? t('painterOpen') : /a project is open/.test(message) ? t('projectOpen')
+  : /was not found/.test(message) ? t('painterMissing') : t('failed', { message })
+function translate(code) {
+  words = languages[code]; document.documentElement.lang = $('language').value = code
+  document.querySelectorAll('[data-t]').forEach(e => { e.textContent = t(e.dataset.t) })
+  document.querySelectorAll('[data-label]').forEach(e => { e.ariaLabel = t(e.dataset.label) })
+  for (const option of $('meshMapSize').options) { option.value = parseInt(option.value); option.textContent = t('upTo', { n: option.value }) }
+  $('status').textContent = t(data ? 'analysed' : 'ready')
+  drawMethod()
+  if (data?.kind === 'project') { drawTree(); detail() } else if (data) drawGraph()
+}
+
+let api, data, source, folder, picked, graph, output, screenBefore
+let skippedSets, skipped, frozen, values, preset
+
+function show(id) {
+  for (const main of document.querySelectorAll('main')) main.hidden = main.id !== id
+  $('other').hidden = id === 'home' || id === 'busy'
+  $('file').textContent = id === 'home' ? '' : source || ''
+}
+function busy(title, canCancel = false) {
+  $('busyTitle').textContent = title; $('busyText').textContent = ''; $('bar').removeAttribute('value')
+  $('cancel').hidden = !canCancel; $('cancel').disabled = false; show('busy')
+}
+function fail(message, screen) { $('status').textContent = $('messageText').textContent = explain(message); show(screen); $('message').showModal() }
+
+// Called by the app
+function step(name) {
+  $('busyText').textContent = t({ PAINTER: 'painter', LOCATE: 'locate', OPENING: 'opening', READING: 'reading' }[name])
+}
+function progress(done, name) { $('bar').max = $('bar').total || 1; $('bar').value = done; $('busyText').textContent = `${done} / ${$('bar').total} : ${name}` }
+async function openFile(path) {
+  if (!path || !$('busy').hidden) return
+  const before = data ? (data.kind === 'project' ? 'project' : 'substance') : 'home', oldSource = source
+  source = path; busy(t('analysing'))
+  const answer = await api.open(path)
+  if (answer.error) { source = oldSource; return fail(answer.error, answer.error === 'UNKNOWN_FILE' ? before : 'home') }
+  data = answer; setFolder(data.folder); $('status').textContent = t('analysed')
+  data.kind === 'project' ? startProject() : startSubstance()
+}
+
+// --- Projects
+const walk = (layers, visit, parent) => layers.forEach(l => { visit(l, parent); walk(l.layers, visit, l) })
+const canFreeze = item => item.fate ? item.fate !== 'pixels' && item.type !== 'AnchorPointEffect' : item.kind === 'image'
+const layerFate = l => KINDS[l.kind]
+function fateOf(item, off) {
+  if (off) return 'skipped'
+  const fate = item.fate || layerFate(item)
+  if (item.kind === 'light') return item.effects.some(e => frozen.has(e.uid)) ? 'pixels' : fate
+  return frozen.has(item.uid) ? 'pixels' : fate
+}
+function startProject() {
+  skippedSets = new Set(); skipped = new Set(); frozen = new Set(); picked = null; $('keepEffects').checked = true
+  drawTree(); detail(); show('project')
+}
+function drawTree() {
+  const counts = { editable: 0, test: 0, pixels: 0, skipped: 0 }
+  const chip = fate => { counts[fate]++; return el('span', { className: `chip ${fate}`, textContent: t(fate) }) }
+  const row = (item, depth, off, box, className = '') => {
+    const name = el('button', { className: 'name', textContent: item.name, title: item.name })
+    const e = el('div', { className: `row ${className} ${off ? 'off' : ''} ${picked === item ? 'picked' : ''}` }, box, name, item.layers && !item.kind ? null : chip(fateOf(item, off)))
+    e.style.paddingLeft = `${8 + depth * 18}px`
+    e.onclick = event => { if (event.target.type !== 'checkbox') { picked = item; drawTree(); detail() } }
+    return e
+  }
+  const check = (set, key, disabled, label) => {
+    const box = el('input', { type: 'checkbox', checked: !set.has(key), disabled, ariaLabel: `${t('convert')} ${label}` })
+    box.onchange = () => { box.checked ? set.delete(key) : set.add(key); drawTree(); detail() }
+    return box
+  }
+  const layerRows = (layer, depth, off) => {
+    const isOff = off || skipped.has(layer.uid)
+    return [row(layer, depth, isOff, check(skipped, layer.uid, off, layer.name)),
+      ...layer.effects.map(e => row(e, depth + 2, isOff, el('span', { textContent: e.place === 'mask' ? '◐' : 'ƒ', title: t(e.place === 'mask' ? 'maskEffect' : 'layerEffect') }), 'effect')),
+      ...layer.layers.flatMap(child => layerRows(child, depth + 1, isOff))]
+  }
+  const top = $('tree').scrollTop
+  $('tree').replaceChildren(el('h3', { textContent: t('tick') }), ...data.sets.map(set => {
+    const off = skippedSets.has(set.name), rows = set.layers.flatMap(l => layerRows(l, 1, off)), layers = off ? [] : rows
+    return el('div', { className: 'set' }, row(set, 0, off, check(skippedSets, set.name, false, set.name)), ...layers)
+  }))
+  $('tree').scrollTop = top
+  $('summary').replaceChildren(...FATES.map(key => el('div', { title: t(key + 'T') }, el('span', { className: `chip ${key}`, textContent: t(key) }), `${counts[key]}`)))
+  $('convertProject').disabled = data.sets.every(s => skippedSets.has(s.name))
+}
+function change(before, after) {
+  return el('div', { className: 'change' }, el('div', {}, el('small', { textContent: t('inPainter') }), before), el('div', {}, el('small', { textContent: t('inTc') }), after))
+}
+function effectText(e) {
+  const fate = fateOf(e, false)
+  if (e.type === 'AnchorPointEffect') return t('anchorT')
+  if (e.filter === 'Furbrush_Filter' && fate === 'editable') return t('furT')
+  if (e.filter === 'baked_lighting_stylized' && fate === 'editable') return t('lightT')
+  return t(fate + 'T')
+}
+function detail() {
+  const item = picked, box = $('detail')
+  if (!item) return box.replaceChildren(el('div', {}, el('h3', { textContent: t('whatChanges') }), el('p', { textContent: t('clickHint') })),
+    el('div', { className: 'legend' }, ...FATES.map(key => el('div', {}, el('span', { className: `chip ${key}`, textContent: t(key) }), el('span', { className: 'dim', textContent: t(key + 'T') })))),
+    el('div', { className: 'dim' }, el('h3', { textContent: t('goodToKnow') }), t('goodToKnowText')))
+  const parts = [el('h2', { textContent: item.name })]
+  if (item.layers && !item.kind) {
+    parts.push(el('p', { textContent: t('setText', { size: item.resolution.join(' × ') }) }))
+  } else {
+    const isLayer = !!item.kind
+    parts.push(isLayer ? change([t(item.kind), item.has_mask && t('withMask'), !item.visible && t('hiddenL')].filter(Boolean).join(', '), frozen.has(item.uid) ? t('pixelsT') : t(item.kind + 'T'))
+      : change(`${t(item.place === 'mask' ? 'maskEffect' : 'layerEffect')} (${item.filter || item.name})`, effectText(item)))
+    if (isLayer && item.effects.some(e => e.type === 'AnchorPointEffect')) parts.push(el('p', { className: 'pixels', textContent: t('anchorNote') }))
+    if (item.twin && fateOf(item, false) === 'pixels') parts.push(el('p', { className: 'dim', textContent: t('twinNote', { twin: item.twin }) }))
+    if (canFreeze(item)) {
+      const radio = (label, isFrozen) => {
+        const input = el('input', { type: 'radio', name: 'as', checked: frozen.has(item.uid) === isFrozen })
+        input.onchange = () => { isFrozen ? frozen.add(item.uid) : frozen.delete(item.uid); drawTree(); detail() }
+        return el('label', {}, input, ` ${label}`)
+      }
+      parts.push(el('fieldset', {}, el('legend', { textContent: t('convertAs') }), radio(t(item.kind ? 'replaceableImage' : 'editableEffect'), false), radio(t('pixelsOption'), true)))
+    }
+  }
+  box.replaceChildren(el('div', {}, ...parts))
+}
+$('keepEffects').onchange = () => {
+  frozen.clear()
+  if (!$('keepEffects').checked) data.sets.forEach(s => walk(s.layers, l => [l, ...l.effects].filter(canFreeze).forEach(i => frozen.add(i.uid))))
+  drawTree(); detail()
+}
+function drawMethod() { $('methodText').textContent = t($('noPainter').checked ? 'noPainterT' : 'withPainterT') }
+$('noPainter').onchange = $('withPainter').onchange = drawMethod
+$('meshMaps').onchange = () => { $('meshMapSize').disabled = !$('meshMaps').checked }
+$('convertProject').onclick = async () => {
+  const sets = data.sets.filter(s => !skippedSets.has(s.name))
+  let total = 0
+  const count = layers => layers.forEach(l => { if (!skipped.has(l.uid)) { total++; count(l.layers) } })
+  sets.forEach(s => count(s.layers))
+  busy(t('converting'), true); $('bar').total = total
+  const answer = await api.convert_project(source, { sets: sets.map(s => s.name), skipped: [...skipped].map(String), frozen: [...frozen].map(String), painter: $('withPainter').checked, meshMaps: $('meshMaps').checked, meshMapSize: $('meshMapSize').value, folder })
+  if (answer.error) return fail(answer.error, 'project')
+  const lines = [], tested = []
+  sets.forEach(s => walk(s.layers, l => l.effects.forEach(e => { if (e.fate !== 'pixels' && !frozen.has(e.uid) && answer.results[e.uid]) tested.push([l, e, answer.results[e.uid]]) })))
+  const kept = tested.filter(t => t[2] === 'editable'), lost = tested.filter(t => t[2] === 'pixels')
+  lines.push(el('p', { className: 'editable', textContent: t('kept', { n: kept.length }) }))
+  if (lost.length) lines.push(el('p', { className: 'pixels', textContent: t('lost', { list: [...new Set(lost.map(([l, e]) => `${l.name} › ${e.name}`))].join(', ') }) }))
+  answer.warnings.forEach(w => lines.push(el('p', { className: 'dim', textContent: warningText(w) })))
+  finish(answer.seconds < 90 ? t('doneSeconds', { n: answer.seconds }) : t('doneMinutes', { n: Math.round(answer.seconds / 60) }), answer.output, lines, 'project')
+}
+function warningText(w) {
+  let m
+  if (m = w.match(/^folder "(.*)": merged/)) return t('wMerged', { name: m[1] })
+  if (m = w.match(/^"(.*)": could not be computed without Painter and is only in "Painter result": (.*)$/)) return t('wResult', { list: `${m[1]} › ${m[2]}` })
+  if (m = w.match(/^channel "(.*)" became (.*)$/)) return t('wChannel', { name: m[1], new: m[2] })
+  if (m = w.match(/^channel "(.*)": a blend mode/)) return t('wBlend', { name: m[1] })
+  if (m = w.match(/^texture set "(.*)" was left out/)) return t('wSet', { name: m[1] })
+  if (m = w.match(/^"(.*)": only the first/)) return t('wStacks', { name: m[1] })
+  if (m = w.match(/^the project takes (\d+) GiB/)) return t('wSize', { n: m[1] })
+  return w
+}
+
+// --- Substances
+function startSubstance() { pickGraph(0); show('substance') }
+function pickGraph(index) { graph = index; values = {}; preset = ''; drawGraph() }
+function graphFate(g) { return { tcmat: ['editable', t('badgeMat')], tcmask: ['editable', t('badgeMask')], maybe: ['test', t('test')] }[g.target] || ['bad', t('badgeNo')] }
+function drawGraph() {
+  const g = data.graphs[graph], [color, label] = graphFate(g)
+  $('graphs').replaceChildren(...data.graphs.map((one, i) => el('button', { className: `graph ${i === graph ? 'picked' : ''}`, onclick: () => pickGraph(i) }, one.name, el('br'), el('span', { className: graphFate(one)[0], textContent: graphFate(one)[1] }))))
+  $('sizeBox').hidden = g.target !== 'tcmat'; $('convertGraph').disabled = !g.target
+  const text = { tcmat: 'mat', tcmask: 'mask', maybe: 'maybe' }[g.target] || 'no'
+  $('graphDetail').replaceChildren(el('div', {}, el('h2', { textContent: g.name }), el('p', {}, el('span', { className: `chip ${color}`, textContent: label })),
+    change(t({ filter: 'kindFilter', mesh: 'kindMesh', material: 'kindMaterial' }[g.kind]), t(text + 'T')), el('p', { textContent: t(text + 'N') }),
+    g.inputs.length && g.target === 'tcmat' ? el('p', { className: 'pixels', textContent: t('emptyInputs', { list: g.inputs.join(', ') }) }) : null,
+    g.twin ? el('p', { className: 'dim', textContent: t('graphTwin', { twin: g.twin }) }) : null))
+  const rows = g.parameters.map(parameterRow)
+  let choice = null
+  if (g.presets.length) {
+    const select = el('select', { ariaLabel: t('preset') }, el('option', { value: '', textContent: t('defaults') }), ...g.presets.map(p => el('option', { textContent: p, value: p })))
+    select.value = preset
+    select.onchange = async () => {
+      select.disabled = true
+      g.defaults ||= g.parameters
+      const answer = select.value ? await api.preset(graph, select.value) : g.defaults
+      select.disabled = false
+      if (answer.error) return fail(answer.error, 'home')
+      g.parameters = answer; preset = select.value; values = {}; drawGraph()
+    }
+    choice = el('div', { className: 'param' }, el('span', { textContent: t('preset') }), select)
+  }
+  $('parameters').replaceChildren(el('h3', { textContent: t(g.target ? 'settingsUse' : 'settings') }), ...(choice ? [choice] : []), ...rows, ...(rows.length ? [] : [el('p', { className: 'dim', textContent: t('noSettings') })]))
+}
+const hex = rgb => '#' + rgb.map(v => Math.round(Math.min(1, Math.max(0, v)) * 255).toString(16).padStart(2, '0')).join('')
+const unhex = text => [1, 3, 5].map(i => parseInt(text.slice(i, i + 2), 16) / 255)
+function parameterRow(p) {
+  const row = el('label', { className: 'param', title: p.description }, el('span', { textContent: p.label }))
+  const set = value => { values[p.name] = value; row.classList.add('changed') }
+  const current = p.name in values ? values[p.name] : p.value
+  if (p.widget === 'Combobox') {
+    const select = el('select', {}, ...Object.entries(p.choices).map(([name, value]) => el('option', { value, textContent: name })))
+    select.value = current; select.onchange = () => set(+select.value); row.append(select)
+  } else if (p.widget === 'Togglebutton' || typeof current === 'boolean') {
+    const box = el('input', { type: 'checkbox', checked: !!current }); box.onchange = () => set(+box.checked); box.style.justifySelf = 'start'; row.append(box)
+  } else if (current?.color || current?.[0]?.color) {
+    const input = el('input', { type: 'color', value: hex((current.color ? current : current[0]).color) })
+    input.oninput = () => set(current.color ? { color: unhex(input.value) } : [{ color: unhex(input.value) }, ...current.slice(1)]); row.append(input)
+  } else if (Array.isArray(current)) {
+    const list = [...current]
+    row.append(el('span', { className: 'many' }, ...list.map((v, i) => { const n = el('input', { type: 'number', value: +v.toFixed(4), step: p.step || 'any', ariaLabel: `${p.label} ${i + 1}` }); n.onchange = () => { list[i] = +n.value; set([...list]) }; return n })))
+  } else if (typeof current === 'number') {
+    // Substance keeps angles in turns
+    const unit = p.widget === 'Angle' ? 360 : 1, isInt = Number.isInteger(p.value) && Number.isInteger(p.step ?? 1) && p.widget !== 'Angle'
+    const isRandom = p.widget === 'RandomSeed', min = isRandom ? 0 : p.min ?? 0, max = isRandom ? 1000 : p.max > min ? p.max : 1
+    const step = isRandom ? 1 : isInt ? 1 : unit === 360 ? 1 : p.step || 0.01
+    const slide = el('input', { type: 'range', min, max, step }), number = el('input', { type: 'number', min: isRandom ? 0 : '', step: isInt || isRandom ? 1 : 'any', ariaLabel: p.label })
+    slide.value = number.value = +(current * unit).toFixed(4)
+    slide.oninput = () => { number.value = slide.value; set(+slide.value / unit) }
+    number.onchange = () => { slide.value = number.value; set(+number.value / unit) }
+    row.append(slide, number)
+  } else row.append(el('span', { className: 'dim', textContent: t('keptAsIs') }))
+  if (p.name in values) row.classList.add('changed')
+  return row
+}
+$('convertGraph').onclick = async () => {
+  const g = data.graphs[graph]
+  busy(t('converting'))
+  const answer = await api.convert_graph(graph, values, preset, $('size').value, folder)
+  if (answer.error) return fail(answer.error, ERRORS.includes(answer.error) ? 'substance' : 'home')
+  const isMask = answer.output.endsWith('.tcmask')
+  finish(t(isMask ? 'doneMask' : 'doneMat'), answer.output, [el('p', { textContent: folder === data.folder
+    ? t('inLibrary', { shelf: isMask ? 'My smart masks' : 'My smart materials' }) : t('copyTo', { folder: data.folder }) })], 'substance')
+}
+
+// --- Shared
+function finish(title, path, lines, back) {
+  output = path; screenBefore = back
+  $('doneTitle').textContent = title; $('donePath').textContent = path; $('doneList').replaceChildren(...lines); $('status').textContent = title
+  $('openTc').hidden = back !== 'project'; show('done')
+}
+function setFolder(path) { folder = path; document.querySelectorAll('.folder').forEach(e => { e.textContent = path }) }
+document.querySelectorAll('.pickFolder').forEach(b => { b.onclick = async () => { const path = await api.choose_folder(folder); if (path) setFolder(path) } })
+$('choose').onclick = $('other').onclick = async () => openFile(await api.choose_file())
+$('cancel').onclick = () => { $('cancel').disabled = true; api.cancel(); $('busyText').textContent = t('cancelling') }
+$('openTc').onclick = () => api.open_in_texturecraft(output)
+$('reveal').onclick = () => api.reveal(output)
+$('back').onclick = () => { show(screenBefore); $('status').textContent = t('analysed') }
+document.addEventListener('dragover', () => $('drop').classList.add('over'))
+for (const type of ['dragleave', 'drop']) document.addEventListener(type, () => $('drop').classList.remove('over'))
+$('language').onchange = () => { translate($('language').value); api.save_language($('language').value) }
+addEventListener('pywebviewready', async () => {
+  api = pywebview.api
+  const known = await api.languages(), wanted = known.saved || navigator.language
+  languages = known.all
+  $('language').replaceChildren(...Object.entries(languages).map(([code, one]) => el('option', { value: code, textContent: one.name })))
+  translate(Object.keys(languages).find(code => code === wanted) || Object.keys(languages).find(code => code.split('-')[0] === wanted.split('-')[0]) || 'en')
+  api.page_ready()
+})
+</script>
+</body>
+</html>
