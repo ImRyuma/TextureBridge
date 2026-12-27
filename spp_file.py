@@ -482,7 +482,7 @@ class SceneReader:
             faces = self.array("<u4", 5)
             if (faces[:, 1] != 3).any() or faces[:, 2:].max(initial=0) >= len(mesh["positions"]):
                 raise ValueError(f"{mesh['name']} is not made of triangles")
-            mesh["faces"] = faces[:, 2:]
+            mesh["faces"], mesh["polygons"] = faces[:, 2:], np.cumsum(faces[:, 0] != 0)
             self.at = end  # bones
         return mesh
 
@@ -629,6 +629,23 @@ class SppFile:
         if kind not in (0, 1):
             raise SppError(f"unknown normal map format {kind}")
         return kind == 1
+
+    @cached_property
+    def versions(self):
+        """The Painter that created the project and the one that saved it last, as "12.2.0", or None where it is not told."""
+        settings = self.read("projectsettings.ini") or b""
+
+        def number(name):
+            # Qt's binary settings: the name, the type of the value (4 bytes), a null flag, the value
+            name = name.encode("utf-16-be")
+            start = settings.find(name) + len(name) + 5
+            return int.from_bytes(settings[start : start + 4], "big") if name in settings else None
+
+        def version(event):
+            parts = [number(f".versionAt{event}/{part}") for part in ("major", "minor", "patch")]
+            return None if None in parts else ".".join(map(str, parts))
+
+        return {"created": version("Creation"), "saved": version("LastSave")}
 
     # Resources
 

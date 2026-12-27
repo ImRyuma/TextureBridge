@@ -344,6 +344,17 @@ def test_baked_maps():
     assert spp.baked_maps(spp.materials[0])["normal_base"][0, 0].tolist() == [1000, 64535, 1000]
 
 
+def test_versions():
+    def settings(event, *version):
+        names = [f".versionAt{event}/{part}".encode("utf-16-be") for part in ("major", "minor", "patch")]
+        return b"".join(struct.pack(">I", len(name)) + name + struct.pack(">IBI", 2, 0, number) for name, number in zip(names, version))
+
+    both = settings("Creation", 9, 1, 2) + settings("LastSave", 12, 2, 0)
+    assert project(**{"projectsettings.ini": both}).versions == {"created": "9.1.2", "saved": "12.2.0"}
+    assert project(**{"projectsettings.ini": settings("Creation", 2019, 3, 3)}).versions == {"created": "2019.3.3", "saved": None}  # as old ones
+    assert project().versions == {"created": None, "saved": None}
+
+
 def test_mesh():
     glb, names = project(**{"paint/scene.assbin": scene()}).mesh()
     assert names == ["renamed"]

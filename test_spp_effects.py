@@ -6,6 +6,8 @@ import struct
 import numpy as np
 
 import spp_effects as fx
+import spp_generators
+import spp_substance as noise
 
 BASECOLOR, HEIGHT, ROUGHNESS, NORMAL = 1, 2, 128, 1 << 22
 rng = np.random.default_rng(0)
@@ -143,6 +145,26 @@ assert close(filtered("transform", gray, offset=(0.0, 0.0), **steps)[0], gray[:,
 assert refuses(filtered, "transform", gray, offset=(0.0, 0.0), **{**steps, "rotation": 0.1})
 assert refuses(filtered, "blur_directional", gray, intensity=4.0, mblurangle=0.1)
 assert refuses(filtered, "invert", gray, invert=1, unknown=2) and refuses(filtered, "clouds_1", gray)
+spots = rng.random((64, 64, 1), np.float32) > 0.99
+rows, columns = np.nonzero(spots[..., 0])
+down, across = (abs(np.arange(64)[(slice(None), *[None] * (2 - axis))] - places) for axis, places in ((0, rows), (1, columns)))
+apart = np.sqrt(down**2 + across**2).min(-1)[..., None]
+across_edges = np.sqrt(np.minimum(down, 64 - down) ** 2 + np.minimum(across, 64 - across) ** 2).min(-1)[..., None]
+flat_bevel = {"uv_tiling": 0, "bevel_mode": 0, "smoothing": 0.0, "non_uniform_blur": 0}
+spots = spots.astype(np.float32)
+assert close(filtered("bevel", spots, distance=1.0, **flat_bevel)[0], np.clip(1 - apart / 6.4, 0, 1))
+assert close(filtered("bevel", 1 - spots, distance=-1.0, **{**flat_bevel, "uv_tiling": 1})[0], np.clip(across_edges / 6.4, 0, 1))
+assert filtered("bevel", gray, distance=0.0, **flat_bevel)[0].shape == gray.shape
+kernel[32, 32], kernel[36, 36] = 1, 0
+angular = filtered("bevel", kernel, distance=1.0, **{**flat_bevel, "bevel_mode": 1})[0]
+assert close(angular[36, 36], 1 - 4 / 6.4) and close(angular[32, 36], angular[36, 36])
+smoothed = filtered("bevel", 1 - kernel, distance=0.001, **{**flat_bevel, "smoothing": 2.0})[0]
+assert smoothed[32, 32] == 0 and 0.5 < smoothed[32, 33] < 1 and close(smoothed[:28], 1)
+assert refuses(filtered, "bevel", gray[:32], alpha=opaque[:32], distance=1.0, **flat_bevel)
+outline = {"mask_position": 1, "switch": 0, "input_threshold": 1.0, "width": 0.25, "blur": 0.0, "curve": 0.0}
+line = filtered("mask_outline", kernel, **outline)[0][32, 32:42, 0]
+assert close(line, np.clip([0, *(8 - np.arange(1, 10)) / 7], 0, 1))
+assert refuses(filtered, "mask_outline", kernel, **{**outline, "blur": 0.5}) and refuses(filtered, "mask_outline", kernel, ROUGHNESS, **outline)
 fur = {"invert": 0, "cutoff_high": 1.0, "cutoff_low": 0.0, "Fur_Strengh": 0.0, "Pattern_Hardness": 0.5, "Pattern_Peak": 0.3}
 assert close(filtered("Furbrush_Filter", gray, **fur)[0], gray)
 assert fx.filter_name(filter_action("blur")) == "blur"
@@ -151,4 +173,110 @@ content = np.zeros((2, 2, 1), np.float32), np.ones((2, 2), np.float32)
 assert fx.apply_filter(empty, content, fx.MASK, None, None) is content
 selection = {"": "DataActionFilterColorSelection", "uid": 2}
 assert [effect["name"] for effect in fx.spp_project.effects({"items": [None, empty, selection]})] == ["Filter", "Color selection"]
+
+# Generators: the expected values were read in masks made by Painter
+SMALL = (64, 64)
+flat_maps = {"world_space_normals": (0.5, 1.0, 0.5), "position": (0.5, 0.2, 0.5), "curvature": (0.4,), "ambient_occlusion": (0.3,), "thickness": (0.6,)}
+
+
+def generated(name, values, images=flat_maps):
+    procedural = filter_action(name, sources=[{"input": {"identifier": key}, "source": {"": key}} for key in images], **values)["procedural"]
+    return spp_generators.generated(procedural, SMALL, lambda source: np.float32(images[source[""]]).reshape(1, 1, -1))
+
+
+def settings(name, **changed):
+    neutral = {"balance": 0.5, "contrast": 0.0, "curvature_mode": 4, "texture_scale": 1.0, "texture2_scale": 1.0}
+    expected = spp_generators.GENERATORS[name][1].split()
+    return {**{key: next((value for end, value in neutral.items() if key.endswith(end)), 0) for key in expected}, **changed}
+
+
+sunny = {"invert": 0, "Horizontal_Angle": 0.25, "Highlight_Glossiness": 0.0, "Highlight_Level": 0.0}
+assert close(generated("light", {**sunny, "Vertical_Angle": 0.75, "light_attenuation": 0.0}), 0, 1e-3)  # from below
+assert close(generated("light", {**sunny, "Vertical_Angle": 0.25, "light_attenuation": 0.0}), 1, 1e-3)
+assert refuses(generated, "light", {**sunny, "Vertical_Angle": 0.75})
+assert close(generated("mg_ambient_occlusion", settings("mg_ambient_occlusion")), 0.3)
+assert close(generated("mg_ambient_occlusion", settings("mg_ambient_occlusion", ao_invert=1, global_invert=1)), 0.3)
+assert close(generated("mg_curvature", settings("mg_curvature", curvature_sharp=1.0)), 1 - 2 * (127 / 255) * 0.6, 1e-3)
+details = settings("mg_curvature", visibleifMicro=1, microdetails_normal=1, microdetails_curvature_type=1)
+assert refuses(generated, "mg_curvature", details)
+assert close(generated("mg_position", settings("mg_position", position_direction_topbottom_opacity=1.0, position_balance=0.8)), 0.2**5.8)
+editor = settings("mg_mask_editor", thickness_opacity=1.0, ao_opacity=0.5, ao_blendmode=3)
+assert close(generated("mg_mask_editor", editor), 0.6 * 0.65)
+old_editor = {old: editor[new] for old, new in zip(spp_generators.OLD_EDITOR, spp_generators.EDITOR)}
+assert len(spp_generators.OLD_EDITOR) == len(spp_generators.EDITOR) and close(generated("mg_mask_editor", old_editor), 0.6 * 0.65)
+textured = settings("mg_ambient_occlusion", texture_opacity=0.5, texture_blendmode=1, texture_scale=3.0)
+assert close(generated("mg_ambient_occlusion", textured, {**flat_maps, "texture": (0.2, 0.4, 0.6)}), 0.5)
+assert close(generated("mg_ambient_occlusion", {**textured, "texture_triplanar": 1}, {**flat_maps, "texture": (0.2, 0.4, 0.6)}), 0.5)
+assert refuses(generated, "mg_ambient_occlusion", textured)
+ramp = {"invert": 0, "Position": 0.5, "contrast": 0.0, "point_1_world": (0.5, 0.0, 0.5), "point_2_world": (0.5, 0.4, 0.5)}
+assert close(generated("3d_linear_gradient", ramp), 0.5)
+border = filter_action("mg_uv_border_distance", invert=0, position=0.5, contrast=0.0, Intensity=0.0, distance=0.25)["procedural"]
+half = np.zeros((*SMALL, 1), np.float32)
+half[:, :32] = 1
+near = spp_generators.generated(border, SMALL, None, lambda: half)[5, :, 0]
+assert close(near[28:33], (0.5, 0.625, 0.75, 0.875, 0)) and near[0] == near[31]
+# Graphs: a size function, an input and a levels that inverts it
+def graph(*nodes, output, functions=b""):
+    """The .sbsasm of nodes given as lists of words, behind `functions`, with one output (uid 9)."""
+    code, positions = bytearray(0x34) + functions, []
+    for words in nodes:
+        positions.append(len(code) - 0x34)
+        code += b"".join(struct.pack("<f" if isinstance(word, float) else "<I", word) for word in words)
+    struct.pack_into("<I", code, 0x2C, len(code) - 0x34)
+    code += struct.pack("<2HI", 1, 0, 9)
+    table = len(code) - 0x34
+    code += struct.pack(f"<{len(nodes)}I", *positions)
+    outputs = len(code) - 0x34
+    code += struct.pack("<2I", 0, output)
+    return bytes(code) + struct.pack("<4I", len(nodes), table, outputs, 0)
+
+
+class Shelf(Project):
+    is_directx = False
+
+    def __init__(self, code, output):
+        inputs = b'<input uid="7" identifier="input"/><input uid="8" identifier="$outputsize"/>'
+        self.data = archive({"a/graph.sbsasm": code, "a/graph.xml": b'<output uid="9" identifier="%s"/>' % output + inputs})
+
+    def resource(self, url):
+        return self.data
+
+
+size = struct.pack("<2HI", 1, 2 | 1 << 6 | 2 << 8 | 2 << 10, 8)  # get2i[$outputsize]
+invert = [0x0039001F, 0x140, 0, 0, *[1.0] * 4, *[0.0] * 4]
+shelf = Shelf(graph([0x00390021, 7, 0], invert, output=1, functions=size), b"output")
+corrected = filter_action("color_correct")
+assert close(fx.apply_filter(corrected, (color, opaque), BASECOLOR, shelf, None)[0], 1 - color)
+rough = gray, opaque
+assert fx.apply_filter(corrected, rough, ROUGHNESS, shelf, None) is rough
+assert refuses(fx.apply_filter, corrected, rough, fx.MASK, shelf, None)
+assert refuses(fx.apply_filter, corrected, (color, opaque * 0.5), BASECOLOR, shelf, None)
+assert refuses(fx.apply_filter, corrected, (color, opaque), BASECOLOR, Shelf(graph([0x0039003E, 0], output=0, functions=size), b"output"), None)
+
+# A material with a constant roughness and nothing else
+skin = {"": "DataSourceProcedural", "opacity": 1.0, "action": fill, "procedural": filter_action("skin_human_flat")["procedural"]}
+shelf = Shelf(graph([0x0130000C, 0.25], output=0), b"roughness")
+assert close(fx.fill_source(skin, ROUGHNESS, (8, 8), shelf)[0], 0.25)
+assert refuses(fx.fill_source, skin, HEIGHT, (8, 8), shelf)
+
+# Rows and columns give the same as the points they stand for
+x, y = np.linspace(-0.3, 1.4, 50)[None], np.linspace(-0.6, 1.2, 40)[:, None]
+for repeats in ((True, False), (False, True)):
+    assert np.array_equal(fx.bilinear(color, x, y, repeats), fx.bilinear(color, *(np.array(at) for at in np.broadcast_arrays(x, y)), repeats))
+
+# Computed noises: a function of a graph (2 * 3 + the first random number), the seeds of a tree, one pattern across the edge
+code = struct.pack("<H", 6) + b"".join(
+    [b"\x00\x09" + struct.pack("<f", 2), b"\x00\x09" + struct.pack("<f", 3), b"\x14\x09\0\0\1\0", b"\x00\x09" + struct.pack("<f", 1)]
+    + [b"\x32\x05\3\0", b"\x12\x09\2\0\4\0"]
+)
+draw = noise.Random(1, noise.NODE_RANDOM)
+assert close(noise.evaluate(noise.read_function(code, 0), {}, {}, {}, draw), 6 + (0xF8A3ED + 0xA01D31) % 2**24 / 2**24, 1e-6)
+draw = noise.TreeRandom(np.array([0, 1]), noise.PATTERN_RANDOM, noise.QUADRANT[0])
+assert close(draw()[:, 0] * 2**24, [0xC72D, 0xD7FCD1 + 0xC72D], 2) and draw().shape == (2, 1)
+assert refuses(noise.evaluate, [(0x3F, 1, 1, ())], {}, {}, {}, None)
+for turn in (0.0, 0.25, 0.1):
+    spot = np.zeros((64, 64))
+    noise.splat(spot, np.add, noise.PATTERNS[2], 0.0, 0.5, 0.25, 0.25, turn, 0.5)
+    assert close(spot, spot[:, ::-1]) and close(spot, spot[::-1]) and close(spot.max(), 0.5, 1e-2) and spot[32, 32] == 0
+assert refuses(noise.image_of, b"", "", (), (64, 32)) and refuses(noise.image_of, bytes(64), "", (), (64, 64))
 print("ok")

@@ -3,10 +3,10 @@
 "sppTitle":".spp 项目","sppText":"转换为 TextureCraft 项目(.tcraft)。您可以先查看每个图层和效果会变成什么,再选择要转换的内容。",
 "sbsarTitle":".sbsar 物质","sbsarText":"材质会变成智能材质(.tcmat)。遮罩滤镜在有完全等效的方案时会变成智能遮罩(.tcmask)。",
 "safe":"您的文件绝不会被修改:转换只会读取它。转换 Painter 项目无需 Painter。.sbsar 文件则需要:必须已安装并关闭 Substance 3D Painter。","never":"绝不修改原始文件","ready":"就绪","analysed":"分析完成",
-"summary":"摘要","options":"选项","keepEffects":"保持效果可编辑","meshMaps":"网格贴图(AO、曲率等)","upTo":"最大 {n} px","saveIn":"保存到","changeFolder":"更改文件夹","convert":"转换","cancel":"取消","cancelling":"正在取消…","language":"语言",
+"aboutFile":"文件","createdWith":"创建版本","savedWith":"上次保存版本","modified":"文件修改时间","fileSize":"文件大小","textureSets":"纹理集","layerCount":"图层和文件夹","hiddenCount":"{n} 个已隐藏","resolution":"分辨率","normals":"法线贴图","notTold":"未记录","summary":"摘要","options":"选项","keepEffects":"保持效果可编辑","meshMaps":"网格贴图(AO、曲率等)","upTo":"最大 {n} px","saveIn":"保存到","changeFolder":"更改文件夹","convert":"转换","cancel":"取消","cancelling":"正在取消…","language":"语言",
 "contents":"文件内容","imageSize":"图像尺寸","settings":"设置","settingsUse":"要使用的设置","noSettings":"此物质没有设置。","preset":"预设","defaults":"默认设置","keptAsIs":"保持不变",
 "tick":"勾选要转换的内容","whatChanges":"会有哪些变化","clickHint":"单击图层或效果,查看它会变成什么并进行选择。","goodToKnow":"须知","goodToKnowText":"Substance 材质的设置会固定为当前值。TextureCraft 使用自己的光照计算,因此凹凸和粗糙度看起来可能略有不同。",
-"method":"方式","noPainter":"不使用 Painter","withPainter":"使用 Painter","noPainterT":"速度快,无需 Painter。最终颜色就是 Painter 保存在文件中的颜色。无法重新计算的图层会合并到“Painter result”图层。","withPainterT":"可保留更多独立图层。必须已安装并关闭 Painter;其窗口会打开,耗时更长。",
+"method":"方式","noPainter":"不使用 Painter","withPainter":"使用 Painter","noPainterT":"速度快,无需 Painter。最终颜色就是 Painter 保存在文件中的颜色。无法重新计算的图层所显示的内容会放入“Painter result”图层,原图层则隐藏保留在旁边。","withPainterT":"可保留更多独立图层。必须已安装并关闭 Painter;其窗口会打开,耗时更长。",
 "inPainter":"在 Painter 中","inTc":"在 TextureCraft 中","convertAs":"转换为","editableEffect":"可编辑效果","replaceableImage":"可替换图像","pixelsOption":"像素",
 "editable":"可编辑","editableT":"在 TextureCraft 中仍可调整。","test":"待测试","testT":"转换时用真实像素测试:结果一致则仍可调整,否则变为像素。","pixels":"像素","pixelsT":"外观相同,但没有设置。","skipped":"已跳过","skippedT":"不会出现在转换后的项目中。",
 "folder":"文件夹","folderT":"带有遮罩和不透明度的文件夹。如果无法重现其混合方式,则会将其合并,原图层以隐藏状态保留在旁边。",
@@ -16,7 +16,7 @@
 "texture":"材质或纹理","textureT":"按项目分辨率变为像素。材质的设置会丢失:请在转换前于 Painter 中调整。",
 "merged":"UDIM 项目的图层","mergedT":"Painter 无法逐个导出 UDIM 项目的图层。所有勾选的图层会合并为一个,每个拼贴的外观保持不变。",
 "withMask":"带遮罩","hiddenL":"隐藏","setText":"纹理集,{size} px。如果取消勾选,模型仍保留此部分,但没有图层。","anchorNote":"其他图层可能通过锚点读取此图层:跳过它会改变那些图层的外观。","twinNote":"TextureCraft 有类似的效果“{twin}”。您可以手动添加,但结果不会完全相同。",
-"maskEffect":"遮罩效果","layerEffect":"图层效果","anchorT":"当它单独位于没有遮罩且没有可见通道的图层上时,会成为锚点。否则,读取它的内容会变为像素。","furT":"四个遮罩效果,执行与 Furbrush 相同的计算:图案、强度与对比度、绘画、截断。毛发会跟随绘画和设置。与 Painter 的实测差异最多 1/255。",
+"maskEffect":"遮罩效果","layerEffect":"图层效果","anchorT":"当它单独位于没有遮罩且没有可见通道的图层上时,会成为锚点。否则,读取它的内容会变为像素。","maskPaintT":"遮罩中独立的绘画效果:可以继续绘制或擦除。笔触不再单独保留。","maskPixelsT":"遮罩中独立的绘画效果,像素相同:可以隐藏、混合或覆盖绘制,但其设置会丢失。","furT":"遮罩效果,执行与 Furbrush 相同的计算:图案、强度与对比度、绘画、截断。毛发会跟随绘画和设置。与 Painter 的实测差异最多 1/255。",
 "badgeMat":"材质 .tcmat","badgeMask":"遮罩 .tcmask","badgeNo":"无法转换","kindFilter":"滤镜","kindMesh":"依赖模型的生成器或材质","kindMaterial":"材质或纹理",
 "matT":"智能材质:一个填充,每个通道有一张由 Painter 按这些设置计算的图像。","matN":"之后无法再更改设置:请现在选好。需要其他版本时,请再次转换。投影、缩放和遮罩在 TextureCraft 中仍可自由更改。",
 "maskT":"包含四个效果的智能遮罩:图案、强度与对比度、绘画、截断。计算方式与 Furbrush 相同,误差在 1/255 以内。","maskN":"全部可编辑。在“Paint”效果中绘制,并为“Fur pattern”效果指定毛发图案(图像或锚点)。",
@@ -25,4 +25,4 @@
 "analysing":"正在分析文件","converting":"正在转换","painter":"正在启动 Substance 3D Painter。其窗口会打开:请勿操作。","locate":"Painter 不在常用文件夹中:请选择“Adobe Substance 3D Painter”程序。","opening":"正在打开文件副本…","reading":"正在读取图层和设置…",
 "doneSeconds":"项目转换完成,用时 {n} 秒","doneMinutes":"项目转换完成,用时 {n} 分钟","kept":"仍可编辑的效果:{n}","lost":"没有完全等效方案、已变为像素的效果:{list}","doneMat":"已创建智能材质","doneMask":"已创建智能遮罩","inLibrary":"它位于 TextureCraft 库的“{shelf}”中。如果 TextureCraft 已经打开,请重新启动。","copyTo":"将其复制到 {folder},即可在 TextureCraft 库中找到。","openTc":"在 TextureCraft 中打开","reveal":"在文件夹中显示","back":"返回选择",
 "CANCELLED":"转换已取消。没有保留未完成的文件。","UNKNOWN_FILE":"此文件既不是 .spp 也不是 .sbsar。","NEEDS_THE_MESH":"此物质取决于模型的形状:无法成为文件。","NOT_A_CURVE":"使用这些设置时,此滤镜不是简单的灰度曲线:它会参考相邻像素或其他图像。由于结果会出错,因此没有创建文件。","painterOpen":"Substance 3D Painter 已打开:请关闭后重试。","projectOpen":"Painter 中有打开的项目:请保存并关闭,然后重试。","painterMissing":"在此计算机上找不到 Substance 3D Painter。","failed":"失败:{message}",
-"wResult":"已合并到“Painter result”图层:{list}。外观保持不变。若要保留这些独立图层,请使用 Painter 转换。","wMerged":"文件夹“{name}”:已合并以保持外观。其图层位于旁边的隐藏文件夹中。","wChannel":"通道“{name}”:现在名为 {new}。","wSet":"纹理集“{name}”:模型未使用,已跳过。","wSize":"项目占用 {n} GiB 内存:请先在 TextureCraft 设置中提高打开上限。","wStacks":"“{name}”:仅转换了材质的第一个图层堆栈。","wBlend":"通道“{name}”:带遮罩文件夹中的混合模式看起来可能略有不同。"}
+"wHalf":"“{name}”:Painter 保存了一些只计算到一半的纹理({list})。要获得准确结果,请在 Painter 中打开项目,等待计算完成后保存,然后重新转换。","wResult":"由“Painter result”图层显示:{list}。外观保持不变。这些图层及其遮罩保留在原位,被隐藏或缺少无法计算的部分。若要全部保留,请使用 Painter 转换。","wMask":"以下遮罩缺少无法计算的操作,其他操作仍在:{list}。“Painter result”图层保持外观。","wPart":"文件夹“{name}”:为保持外观,{list} 已合并到旁边的图层。其他通道仍可在文件夹中编辑。","wMerged":"文件夹“{name}”:已合并以保持外观。其图层位于旁边的隐藏文件夹中。","wChannel":"通道“{name}”:现在名为 {new}。","wSet":"纹理集“{name}”:模型未使用,已跳过。","wSize":"项目占用 {n} GiB 内存:请先在 TextureCraft 设置中提高打开上限。","wStacks":"“{name}”:仅转换了材质的第一个图层堆栈。","wBlend":"通道“{name}”:带遮罩文件夹中的混合模式看起来可能略有不同。"}

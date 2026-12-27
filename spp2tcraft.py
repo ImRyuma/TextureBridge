@@ -29,6 +29,8 @@ from pathlib import Path
 import imagecodecs
 import numpy as np
 
+import spp_stack
+
 
 def find_painter():
     """The Painter program where its installers put it, the Adobe one first."""
@@ -106,6 +108,7 @@ MAX_MESH_MAP_SIZE = 2048
 OPEN_LIMIT = 8 << 30
 # Painter's lib-normal.glsl divides the height slope by 100, TextureCraft by 16
 HEIGHT_STRENGTH = 16 / 100
+DETAIL_NAME = "Painter height detail"
 FORMATS = {"color": "Srgb8", "scalar": "L8", "signed": "L16F", "normal": "Rgb16F"}
 
 # Painter filters and generators TextureCraft has its own version of, by file name
@@ -453,7 +456,7 @@ def encode_png(values, coverage):
 
 def uniform_value(values, coverage, kind):
     """The one value of a fully covered constant image, or None."""
-    if (coverage != 65535).any() or (values != values[0, 0]).any():
+    if any((coverage[::step, ::step] != 65535).any() or (values[::step, ::step] != values[0, 0]).any() for step in (64, 1)):
         return None
     value = TABLES[kind][values[0, 0]].tolist()
     return value * 3 if len(value) == 1 else value
@@ -484,9 +487,10 @@ def levels_curve(before, after, levels):
     """Painter's levels as TextureCraft's, or None when they do not turn `before` into `after`."""
     low, high = levels["input_min"], max(levels["input_max"], levels["input_min"] + 1e-4)
     at_low, at_high = levels["output_min"], levels["output_max"]
-    grays = np.clip((before / 65535 - low) / (high - low), 0, 1)
+    grays = np.clip((np.arange(65536) / 65535 - low) / (high - low), 0, 1)  # of each u16 value
     for gamma in (levels["gamma"], 1 / levels["gamma"]):
-        if np.abs(at_low + grays ** (1 / gamma) * (at_high - at_low) - after / 65535).mean() < 0.002:
+        curve = at_low + grays ** (1 / gamma) * (at_high - at_low)
+        if np.abs(np.take(curve, before) - after / 65535).mean() < 0.002:
             return {"Levels": {"in_low": low, "in_high": high, "gamma": gamma, "out_low": at_low, "out_high": at_high}}
     return None
 
@@ -534,6 +538,15 @@ CLAMPED_MODES = {
     "LinearLight": lambda below, layer: below + 2 * layer - 1,
     "SignedAddition": lambda below, layer: below + 2 * layer - 1,
 }
+
+
+def soft_light(below, layer):
+    """TextureCraft's, which lightens the darkest colors much less than Painter's."""
+    below, layer = np.clip(below, 0, 1), np.clip(layer, 0, 1)
+    top = np.where(below <= 0.25, ((16 * below - 12) * below + 4) * below, np.sqrt(below))
+    return np.where(layer <= 0.5, below - (1 - 2 * layer) * below * (1 - below), below + (2 * layer - 1) * (top - below))
+
+
 # Blend modes the two apps compute differently
 OTHER_MODES = {
     "color": {"Color", "Saturation", "Value", "Tint", "NormalMapCombine", "NormalMapDetail", "NormalMapInverseDetail"},
@@ -545,7 +558,7 @@ OTHER_MODES = {
 
 def can_blend_differ(mode, kind):
     # Heights and normals are not clamped to 0..1
-    return mode in OTHER_MODES[kind] or (kind in ("color", "scalar") and mode in CLAMPED_MODES)
+    return mode in OTHER_MODES[kind] or (kind in ("color", "scalar") and (mode in CLAMPED_MODES or mode == "SoftLight"))
 
 
 def blends_alike(mode, kind, below, layer, alpha, result):
@@ -554,6 +567,10 @@ def blends_alike(mode, kind, below, layer, alpha, result):
         return False
     if not can_blend_differ(mode, kind):
         return True
+    if mode == "SoftLight":
+        given = below + alpha * (soft_light(below, layer) - below)
+        gamma = 1 / 2.2 if kind == "color" else 1  # as the eye sees them
+        return (np.abs(given.clip(0, 1) ** gamma - result.clip(0, 1) ** gamma) > 0.02).mean() <= 0.005
     blended = CLAMPED_MODES[mode](below, layer)
     return not ((np.abs(blended - blended.clip(0, 1)) * alpha).max() > 0.01 and np.abs(below + alpha * (blended - below) - result).max() > 0.01)
 
@@ -561,6 +578,42 @@ def blends_alike(mode, kind, below, layer, alpha, result):
 def encode_values(values, kind):
     """The u16 image that `TABLES` decodes to `values`."""
     return np.searchsorted(TABLES[kind], values).clip(0, 65535).astype(np.uint16)
+
+
+def height_detail(height, normal=None, tile_size=None):
+    """What to blend over the Normal channel (values, coverage) for the height to look as in Painter.
+
+    By default Painter takes the slope between a texel and one neighbor (lib-normal.glsl), TextureCraft between both
+    neighbors, which halves the finest details. `height` is signed, `normal` the finished channel, packed, and
+    `tile_size` the pixels of a UV tile when the image holds several.
+    """
+    rows, columns = height.shape
+    across, along = tile_size or columns, tile_size or rows
+    values, coverage = np.empty((rows, columns, 3), np.uint16), np.empty((rows, columns), np.uint16)
+    inverse = np.array([-1, -1, 1], np.float32)
+
+    def slopes(x, y):
+        return spp_stack.pack(np.dstack([x * across / 100, y * along / 100, np.ones_like(x)]))
+
+    def draw(top):
+        bottom = min(top + 256, rows)
+        h = height.take(range(top - 1, bottom + 1), 0, mode="wrap")
+        up, middle, down = h[:-2], h[1:-1], h[2:]
+        left, right = np.roll(middle, 1, 1), np.roll(middle, -1, 1)
+        found = slopes(left - middle, middle - up)
+        turned_back = [slopes((left - right) / 2, (down - up) / 2)]
+        if normal is not None:
+            channel = spp_stack.pack(spp_stack.unpack(normal[top:bottom]))
+            found = spp_stack.oriented(found, channel)
+            turned_back.append(channel)
+        for other in turned_back:
+            found = spp_stack.oriented(spp_stack.pack(spp_stack.unpack(other) * inverse), found)
+        values[top:bottom] = found.clip(0, 1) * 65535 + 0.5
+        coverage[top:bottom] = (np.abs(found[..., :2] - 0.5).max(-1) > 1 / 255) * 65535
+
+    with ThreadPoolExecutor(4) as pool:  # in bands, for the memory
+        list(pool.map(draw, range(0, rows, 256)))
+    return values, coverage
 
 
 def furbrush_effects(settings, pattern, paint, new_effect):
@@ -729,8 +782,36 @@ class Converter:
         for write in self.writes:
             write.result()
 
+    def finished(self, name, channel, kind):
+        """A channel of a texture set as Painter shows it."""
+        return self.export(name, channel, kind, 16)
+
+    def detail_layer(self, texture_set, channels, read, tile_size=None):
+        """Add the layer of `height_detail` where it shows; `read` gives a finished channel by its Painter id."""
+        ids = {channel: painter_id for painter_id, (channel, _, _) in channels.items()}
+        if "Height" not in ids or texture_set["height_to_normal"] != "Sharp":
+            return
+        values, coverage = read(ids["Height"], "signed")
+        height = (values[..., 0] / np.float32(32767.5) - 1) * (coverage / np.float32(65535))
+        if (height == height[0, 0]).all():
+            return
+        normal = None
+        if "Normal" in ids:
+            values, coverage = read(ids["Normal"], "normal")
+            if coverage.any() and (values[..., :2].min() < 32500 or values[..., :2].max() > 33000):  # not flat
+                part = coverage[..., None] / np.float32(65535)
+                normal = values / np.float32(65535) * part + np.float32([0.5, 0.5, 1]) * (1 - part)
+        values, coverage = height_detail(height, normal, tile_size)
+        if not coverage.any():
+            return
+        if "Normal" not in ids:
+            texture_set["channels"].append(["Normal", FORMATS["normal"]])
+        layer = self.add_layer(DETAIL_NAME, "Paint", {"Normal": {"mode": "NormalMapDetail", "opacity": 1.0}})
+        self.write(f"pixels/layer_{layer}_normal.bin", encode_tiles, values, coverage, "normal")
+        texture_set["stack"].append(layer)
+
     def mask(self, uid):
-        """The mask, with the effects on its top rebuilt as long as TextureCraft can give the same pixels."""
+        """(the mask, whether it is white everywhere), with the effects on its top rebuilt as long as TextureCraft can give the same pixels."""
         effects, above, hidden, base = [*self.details[str(uid)]["mask_effects"]], [], [], None
         values, coverage = self.export(uid, "mask", "scalar")
         while effects and effects[-1]["type"] in ("FilterEffect", "LevelsEffect") and effects[-1]["uid"] not in self.choices.frozen:
@@ -757,12 +838,12 @@ class Converter:
         level = uniform_value(values, coverage, "scalar")
         if not above and not base and level and level[0] in (0.0, 1.0):
             mask["background"] = "White" if level[0] else "Black"
-            return mask
+            return mask, bool(level[0])
         if not base:
             base = [self.effect("Paint", "Paint")]
             self.write(f"pixels/mask_{base[0]['id']}.bin", encode_tiles, values, coverage, "scalar")
         mask["effects"] = base + above
-        return mask
+        return mask, False
 
     def furbrush(self, furbrush, values, coverage):
         """The Furbrush filter over a painted mask rebuilt from TextureCraft's effects, or None."""
@@ -903,9 +984,9 @@ class Converter:
         }
         layer_id = self.new_id()
         layer = {"id": layer_id, "name": name, "visible": source["enabled"], "channels": blends}
-        layer["mask"] = self.mask(uid) if source["hasMask"] else None
+        layer["mask"], is_white = self.mask(uid) if source["hasMask"] else (None, True)
         layer["geometry_mask"] = self.details[str(uid)]["meshes"]
-        covers_all = not layer["geometry_mask"] and (not layer["mask"] or not layer["mask"]["enabled"] or layer["mask"]["background"] == "White")
+        covers_all = not layer["geometry_mask"] and (is_white or not layer["mask"]["enabled"])
 
         def visible(content):
             if not source["enabled"]:
@@ -929,19 +1010,55 @@ class Converter:
             self.mixed = outer | {c for c, b in blends.items() if not covers_all or b != {"mode": "Passthrough", "opacity": 1}}
             children, content, unfaithful = self.convert_folder(source["layers"], channels, depth + 1, folder_modes)
             self.mixed = outer
+            if source["enabled"] and self.details[str(uid)].get("is_merged"):  # by effects on the folder itself
+                unfaithful = True
             if unfaithful or not source["enabled"]:
                 self.anchors = anchors  # a hidden folder records nothing for the layers outside it
             folder = {**layer, "kind": {"Group": {"children": children, "collapsed": False}}}
             if not unfaithful:
                 self.layers[layer_id] = folder
                 return [layer_id], visible({channel: is_full for channel, (_, is_full) in content.items() if channel in blends})
+            if unfaithful is not True and source["enabled"] and not self.reads_anchors(children, unfaithful):
+                # Only these channels are merged, the folder goes on showing the others
+                folder["channels"] = {channel: blend for channel, blend in blends.items() if channel not in unfaithful}
+                self.layers[layer_id] = folder
+                shown = {channel: is_full for channel, (_, is_full) in content.items() if channel in folder["channels"]}
+                kept_ids, kept = [layer_id], visible(shown)
+                blends = {channel: dict(blends[channel]) for channel in blends if channel in unfaithful}
+                layer_id = self.new_id()
+                layer = {**layer, "id": layer_id, "name": f"{name} ({', '.join(blends)})", "channels": blends}
+                if source["hasMask"]:
+                    layer["mask"] = self.mask(uid)[0]
+                self.warnings.append(f'folder "{name}": {", ".join(blends)} merged into one layer to keep its look, the other channels stay in the folder')
+                merged_ids, merged = self.convert_content(source, layer, blends, channels, depth, inherited, visible)
+                return kept_ids + merged_ids, kept | merged
             # The merged layer gives the right look; its source layers stay available in a hidden folder
-            folder |= {"id": self.new_id(), "name": f"{name} (source layers)", "visible": False, "mask": None}
+            folder |= {"id": self.new_id(), "name": f"{name} (source layers)", "visible": False}
+            if source["hasMask"]:
+                layer["mask"] = self.mask(uid)[0]  # its own copy, whose anchor points are those of the layers outside
             folder["channels"] = {channel: {"mode": "Passthrough", "opacity": 1.0} for channel in blends}
             self.layers[folder["id"]] = folder
             placed.append(folder["id"])
             self.warnings.append(f'folder "{name}": merged into one layer to keep its look, its own layers are in the hidden folder beside it')
 
+        ids, content = self.convert_content(source, layer, blends, channels, depth, inherited, visible)
+        return [*placed, *ids], content
+
+    def exports_below(self, source):
+        """Whether the export of a Passthrough layer holds what is below it."""
+        return True
+
+    def reads_anchors(self, ids, channels):
+        """Whether something in these layers reads an anchor point in one of the channels."""
+        for layer in (self.layers[layer_id] for layer_id in ids):
+            children = layer["kind"]["Group"]["children"] if "Group" in layer["kind"] else []
+            if any(f'"channel": "{channel}"' in json.dumps(layer) for channel in channels) or self.reads_anchors(children, channels):
+                return True
+        return False
+
+    def convert_content(self, source, layer, blends, channels, depth, inherited, visible):
+        """Finish a layer with what it shows by itself; the same result as `convert_layer`."""
+        uid, layer_id = source["uid"], layer["id"]
         details = self.details[str(uid)]
         effects = details["content_effects"]
         modes = {blend["mode"] for blend in blends.values()}
@@ -962,7 +1079,7 @@ class Converter:
             uniform[channel] = uniform_value(values, coverage, kind)
         # A Passthrough layer exports the finished stack, which replaces everything below it.
         # shortcut: inside folders it is laid over the stack instead, slightly off where the stack is translucent
-        replaced = {channel for channel in uniform if blends[channel]["mode"] == "Passthrough" and depth == 0}
+        replaced = {channel for channel in uniform if blends[channel]["mode"] == "Passthrough" and depth == 0 and self.exports_below(source)}
         content = visible({channels[painter_id][0]: bool((coverage == 65535).all()) for painter_id, (_, coverage) in images.items()})
         for channel, (mode, _) in content.items():
             content[channel] = ("Normal" if mode == "Passthrough" else mode, content[channel][1])
@@ -975,7 +1092,9 @@ class Converter:
                 if not can_blend_differ(mode, kind):
                     continue
                 if channel in self.mixed:
-                    self.unsafe.add(channel)
+                    # shortcut: the soft light of a folder with a mask or an opacity stays as it is, merge it too if it shows
+                    if mode != "SoftLight" or kind == "signed":
+                        self.unsafe.add(channel)
                     continue
                 blended = self.blended(uid, painter_id, kind, mode, values, coverage, source["hasMask"], blends[channel]["opacity"])
                 if blended is not None:
@@ -984,10 +1103,11 @@ class Converter:
                     if channel in content:
                         content[channel] = ("Normal", content[channel][1])
 
+        is_opaque = all((coverage == 65535).all() for _, coverage in images.values())  # TextureCraft ignores the transparency of an image
         if uniform and None not in uniform.values():
             sources = {channel: {"Uniform": value} for channel, value in uniform.items()}
             layer["kind"] = {"Fill": {"sources": sources, "projection": UV_PROJECTION}}
-        elif details["is_plain_image"] and uid not in self.choices.frozen and not effects and not replaced and {channels[painter_id][2] for painter_id in images} == {"color"}:
+        elif details["is_plain_image"] and uid not in self.choices.frozen and not effects and not replaced and {channels[painter_id][2] for painter_id in images} == {"color"} and is_opaque:
             sources = {}
             for painter_id, (values, coverage) in images.items():
                 channel, file_id, _ = channels[painter_id]
@@ -1005,8 +1125,8 @@ class Converter:
             self.results[uid] = "editable"
         if effects and effects[-1]["type"] == "AnchorPointEffect" and source["enabled"] and modes == {"Disable"} and not layer["mask"]:
             self.results[effects[-1]["uid"]] = "editable"
-            return [*placed, self.anchor_source(effects[-1]["uid"], layer, list(uniform))], {}
-        return [*placed, layer_id], content
+            return [self.anchor_source(effects[-1]["uid"], layer, list(uniform))], {}
+        return [layer_id], content
 
     def mesh_map_ids(self, name):
         return json.loads(painter("js", f"JSON.stringify(alg.mapexport.meshMapIdentifiers({json.dumps(name)}))"))
@@ -1083,15 +1203,19 @@ class Converter:
 
         layer = self.add_layer("Painter layers (merged)", "Paint", {channel: {"mode": "Normal", "opacity": 1.0} for channel, _, _ in channels.values()})
         full = np.full((rows * size, columns * size), 65535, np.uint16)
+        finished = {}
         for source, map_name, file, kind in maps:
             image = self.as_opengl(atlas(file, kind), "normal" if map_name in ("normal", "normal_base") else kind)
             if source == "documentMap":
+                if channels[map_name][0] in ("Height", "Normal"):
+                    finished[map_name] = image, full
                 self.write(f"pixels/layer_{layer}_{channels[map_name][1]}.bin", encode_tiles, image, full, kind)
             else:
                 baked, file_id, comps = MESH_MAPS[map_name]
                 self.write(f"baked/{index}_{file_id}.bin", encode_mesh_map, image if comps == 3 else image[..., 0], comps)
                 texture_set["baked"].append(baked)
         texture_set |= {"resolution": size, "uv_tiles": [1001 + u + 10 * v for v, u in sorted((v, u) for u, v in tiles)], "stack": [layer]}
+        self.detail_layer(texture_set, channels, lambda channel, kind: finished[channel], size)
 
     def default_roughness(self):
         layer_id = self.new_id()
@@ -1113,7 +1237,8 @@ class Converter:
             if not known:
                 slot = next(user)
                 known = (f"User{slot}", f"user{slot}", "scalar")
-                self.warnings.append(f'channel "{name}" became User {slot}')
+                if (became := f'channel "{name}" became User {slot}') not in self.warnings:
+                    self.warnings.append(became)
             channels[name] = known
         return channels
 
@@ -1154,14 +1279,16 @@ class Converter:
                 "resolution": width,
                 "channels": [[channel, FORMATS[kind]] for channel, _, kind in channels.values()],
                 "stack": layers,
-                "height_to_normal": "Sharp",
+                "height_to_normal": "Sharp" if material.get("is_sharp", True) else "Smooth",
                 "height_strength": HEIGHT_STRENGTH,
                 "baked": [] if has_tiles else self.mesh_maps(material["name"], len(texture_sets), width, height),
             }
             if has_tiles:
                 self.merged_tiles(material["name"], len(texture_sets), channels, texture_set)
-            elif height != width:
-                texture_set["resolution_height"] = height
+            else:
+                if height != width:
+                    texture_set["resolution_height"] = height
+                self.detail_layer(texture_set, channels, lambda channel, kind: self.finished(material["name"], channel, kind))
             texture_sets.append(texture_set)
 
         for channel in sorted(self.unsafe):
@@ -1222,7 +1349,8 @@ def read_project(folder):
 def forecast(project):
     """What becomes of each layer and effect, by texture set, top to bottom as Painter shows them.
 
-    `fate` is "editable", "test" (editable if a curve gives the same pixels) or "pixels".
+    `fate` is "editable", "test" (editable if TextureCraft gives the same pixels) or "pixels", and `painterFate` the same
+    when Painter does the conversion. Without Painter, `spp_offline.read_file` tells it for the effects of masks.
     """
     details, document = project
 
@@ -1233,7 +1361,7 @@ def forecast(project):
             fate = "editable"
         elif is_top and not is_furbrush and found["type"] in ("FilterEffect", "LevelsEffect"):
             fate = "test"
-        return {**{key: found.get(key) for key in ("uid", "name", "type", "filter")}, "place": place, "fate": fate, "twin": TWINS.get(found.get("filter"))}
+        return {**{key: found.get(key) for key in ("uid", "name", "type", "filter")}, "place": place, "fate": found.get("fate", fate), "painterFate": fate, "twin": TWINS.get(found.get("filter"))}
 
     def layer(source, depth, merged):
         info = details["layers"][str(source["uid"])]
@@ -1244,7 +1372,7 @@ def forecast(project):
         is_top = True
         for found in reversed(info["mask_effects"]):
             effects.append(effect(found, "mask", is_top, False))
-            is_top = is_top and effects[-1]["fate"] == "test"
+            is_top = is_top and effects[-1]["painterFate"] == "test"
         if info["node"] == "GroupLayerNode":
             kind = "folder"
         elif is_light:
@@ -1257,7 +1385,7 @@ def forecast(project):
             kind = "paint" if info["node"] == "PaintLayerNode" else "texture"
         if merged:
             kind = "merged"
-            effects = [{**e, "fate": "pixels"} for e in effects]
+            effects = [{**e, "fate": "pixels", "painterFate": "pixels"} for e in effects]
         layers = [layer(child, depth + 1, merged) for child in reversed(source.get("layers") or [])]
         return {"uid": source["uid"], "name": source["name"], "visible": source["enabled"], "kind": kind, "has_mask": source["hasMask"], "effects": effects, "layers": layers}
 

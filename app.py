@@ -109,7 +109,9 @@ class Api:
         path = Path(name)
         if path.suffix.lower() == ".spp":
             self._tell("step", "READING")
-            return {"kind": "project", "name": path.stem, "folder": str(path.parent), "sets": spp2tcraft.forecast(spp_offline.read_file(path))}
+            project, found = spp_offline.read_file(path), path.stat()
+            about = {**project[0]["versions"], "modified": found.st_mtime * 1000, "size": found.st_size, "isDirectx": project[0]["is_directx"], "hasTiles": bool(project[0]["uv_tiles"])}
+            return {"kind": "project", "name": path.stem, "folder": str(path.parent), "about": about, "sets": spp2tcraft.forecast(project)}
         if path.suffix.lower() == ".sbsar":
             if self._source != "plane" or not spp2tcraft.painter_answers():
                 self._open(sbsar2tc.opened_plane(), "plane")

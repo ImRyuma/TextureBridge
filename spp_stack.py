@@ -1,6 +1,36 @@
 """Composites Painter's layers the way Painter does, in numpy."""
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
+
+BAND = 1 << 18  # values computed at once, which fit in the cache of a processor
+
+
+def by_bands(function, *images):
+    """function(*images) for a function that works pixel by pixel, in several threads; an image of one row is the same for all."""
+    if min(image.ndim for image in images) < 2:
+        return function(*images)
+    height = max(len(image) for image in images)
+    step = max(BAND * height // max(image.size for image in images), 2)
+    if height <= step:
+        return function(*images)
+
+    def compute(start):
+        return function(*(image if len(image) == 1 else image[start : start + step] for image in images))
+
+    first = compute(0)
+    whole = [np.empty((height, *part.shape[1:]), part.dtype) if len(part) > 1 else part for part in (first if isinstance(first, tuple) else (first,))]
+
+    def put(start, found):
+        for image, part in zip(whole, found if isinstance(found, tuple) else (found,)):
+            if len(image) > 1:
+                image[start : start + step] = part
+
+    put(0, first)
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda start: put(start, compute(start)), range(step, height, step)))
+    return tuple(whole) if isinstance(first, tuple) else whole[0]
 
 
 def linear_to_srgb(v):
@@ -31,12 +61,17 @@ def safe_divide(a, b):
     return a / np.maximum(b, 1e-6)
 
 
+def signed_divide(a, b):
+    """Heights can be negative."""
+    return np.minimum(a / np.where(np.abs(b) < 1e-6, 1e-6, b), 1)
+
+
 def burn(below, layer):
-    return 1 - safe_divide(1 - below, layer)
+    return np.maximum(1 - (1 - below) / np.where(np.abs(layer) < 1e-6, 1e-6, layer), 0)
 
 
 def dodge(below, layer):
-    return safe_divide(below, 1 - layer)
+    return signed_divide(below, 1 - layer)
 
 
 def overlay(below, layer):
@@ -67,6 +102,7 @@ def hsv_mode(hue, saturation, value):
 
 
 BLENDS = {
+    "Below": lambda b, s: b,
     "Replace": lambda b, s: s,
     "Normal": lambda b, s: s,
     "Darken": np.minimum,
@@ -81,12 +117,12 @@ BLENDS = {
     "SoftLight": soft_light,
     "HardLight": lambda b, s: overlay(s, b),
     "VividLight": lambda b, s: np.where(s < 0.5, burn(b, 2 * s), dodge(b, 2 * s - 1)),
-    "LinearLight": lambda b, s: b + 2 * s - 1,
+    "LinearLight": lambda b, s: np.where(s < 0.5, np.maximum(b + 2 * s - 1, 0), np.minimum(b + 2 * s - 1, 1)),
     "PinLight": lambda b, s: np.where(s < 0.5, np.minimum(b, 2 * s), np.maximum(b, 2 * s - 1)),
     "Difference": lambda b, s: np.abs(b - s),
     "Exclusion": lambda b, s: b + s - 2 * b * s,
-    "Divide": safe_divide,
-    "InverseDivide": lambda b, s: safe_divide(s, b),
+    "Divide": signed_divide,
+    "InverseDivide": lambda b, s: signed_divide(s, b),
     "Subtract": lambda b, s: b - s,
     "InverseSubtract": lambda b, s: s - b,
     "SignedAddition": lambda b, s: b + 2 * s - 1,
@@ -100,17 +136,27 @@ BLENDS = {
 }
 
 
+COLOR_MODES = {"Color", "Saturation", "Value", "Tint"}
+GRAY_MODES = {"Color": "Below", "Saturation": "Below", "Tint": "Below", "Value": "Normal"}  # a gray has no hue
+
+
 def is_supported(mode, kind):
-    # On grays Painter's color modes depend on something else than the two values
-    return mode in BLENDS and (kind == "color" or mode not in ("Color", "Saturation", "Value", "Tint"))
+    # Painter blends the transparent parts of colors in another way with the modes made for normals
+    # and what TextureCraft keeps as three channels cannot take only its value from a layer
+    return mode in BLENDS and (kind == "normal" or not mode.startswith("NormalMap")) and (kind, mode) != ("data", "Value")
 
 
 def over(below, layer, alpha, mode, kind):
     """`layer` (values, straight) with `alpha` blended over `below` (values, alpha)."""
-    values, coverage = below
+    return by_bands(lambda *images: over_at_once(*images, mode, kind), *below, layer, alpha)
+
+
+def over_at_once(values, coverage, layer, alpha, mode, kind):
     a, b = alpha[..., None], coverage[..., None]
+    if kind in ("scalar", "signed"):
+        mode = GRAY_MODES.get(mode, mode)
     blended = BLENDS[mode](values, layer)
-    if kind in ("color", "scalar"):
+    if kind in ("color", "scalar", "data") or mode in COLOR_MODES:
         blended = np.clip(blended, 0, 1)
     out = a + b * (1 - a)
     mixed = (1 - a) * b * values + a * (1 - b) * layer + a * b * blended

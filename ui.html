@@ -39,6 +39,8 @@ p { margin:0 0 10px; } .dim { color:var(--dim); }
 .side { background:var(--panel); display:flex; flex-direction:column; gap:20px; }
 .side label { display:flex; gap:8px; align-items:center; margin-bottom:8px; } .side select { width:100%; }
 .path { color:var(--dim); overflow-wrap:anywhere; margin-bottom:8px; user-select:text; }
+.about { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:10px 16px; margin:0 0 20px; padding:12px 14px; background:var(--panel); border:1px solid var(--line); user-select:text; }
+.about dt { color:var(--dim); font-size:10.5px; } .about dd { margin:0; overflow-wrap:anywhere; }
 .set > .row:first-child { background:var(--raised); font-weight:700; margin-top:10px; }
 .row { display:flex; align-items:center; gap:8px; min-height:30px; padding:0 8px; border:1px solid transparent; border-bottom-color:#1b1f23; cursor:pointer; }
 .row:hover { background:var(--raised); } .row.picked { border-color:var(--accent); background:var(--raised); }
@@ -185,11 +187,13 @@ async function openFile(path) {
 
 // --- Projects
 const walk = (layers, visit, parent) => layers.forEach(l => { visit(l, parent); walk(l.layers, visit, l) })
-const canFreeze = item => item.fate ? item.fate !== 'pixels' && item.type !== 'AnchorPointEffect' : item.kind === 'image'
+// What the chosen method makes of an effect; Painter only rebuilds those on top of a mask
+const planned = item => $('withPainter').checked ? item.painterFate : item.fate
+const canFreeze = item => item.fate ? planned(item) !== 'pixels' && !['AnchorPointEffect', 'PaintEffect'].includes(item.type) : item.kind === 'image'
 const layerFate = l => KINDS[l.kind]
 function fateOf(item, off) {
   if (off) return 'skipped'
-  const fate = item.fate || layerFate(item)
+  const fate = planned(item) || layerFate(item)
   if (item.kind === 'light') return item.effects.some(e => frozen.has(e.uid)) ? 'pixels' : fate
   return frozen.has(item.uid) ? 'pixels' : fate
 }
@@ -219,7 +223,7 @@ function drawTree() {
       ...layer.layers.flatMap(child => layerRows(child, depth + 1, isOff))]
   }
   const top = $('tree').scrollTop
-  $('tree').replaceChildren(el('h3', { textContent: t('tick') }), ...data.sets.map(set => {
+  $('tree').replaceChildren(el('h3', { textContent: t('aboutFile') }), about(), el('h3', { textContent: t('tick') }), ...data.sets.map(set => {
     const off = skippedSets.has(set.name), rows = set.layers.flatMap(l => layerRows(l, 1, off)), layers = off ? [] : rows
     return el('div', { className: 'set' }, row(set, 0, off, check(skippedSets, set.name, false, set.name)), ...layers)
   }))
@@ -227,11 +231,34 @@ function drawTree() {
   $('summary').replaceChildren(...FATES.map(key => el('div', { title: t(key + 'T') }, el('span', { className: `chip ${key}`, textContent: t(key) }), `${counts[key]}`)))
   $('convertProject').disabled = data.sets.every(s => skippedSets.has(s.name))
 }
+function about() {
+  const file = data.about, code = $('language').value, number = (n, options) => new Intl.NumberFormat(code, options).format(n)
+  const painter = version => version ? `Painter ${version}` : t('notTold')
+  const [size, unit] = file.size < 2 ** 30 ? [file.size / 2 ** 20, 'megabyte'] : [file.size / 2 ** 30, 'gigabyte']
+  const sizes = [...new Map(data.sets.map(s => [s.resolution.join(), s.resolution])).values()].sort((a, b) => b[0] - a[0])
+  let layers = 0, hidden = 0
+  data.sets.forEach(s => walk(s.layers, l => { layers++; hidden += !l.visible }))
+  const facts = {
+    createdWith: painter(file.created), savedWith: painter(file.saved),
+    modified: new Date(file.modified).toLocaleString(code, { dateStyle: 'medium', timeStyle: 'short' }),
+    fileSize: number(size, { style: 'unit', unit, maximumFractionDigits: 1 }),
+    textureSets: number(data.sets.length) + (file.hasTiles ? ' (UDIM)' : ''),
+    layerCount: number(layers) + (hidden ? ` (${t('hiddenCount', { n: number(hidden) })})` : ''),
+    resolution: sizes.map(s => s[0] === s[1] ? `${s[0]} px` : `${s.join(' × ')} px`).join(', '),
+    normals: file.isDirectx ? 'DirectX' : 'OpenGL',
+  }
+  return el('dl', { className: 'about' }, ...Object.entries(facts).map(([key, value]) => el('div', {}, el('dt', { textContent: t(key) }), el('dd', { textContent: value }))))
+}
 function change(before, after) {
   return el('div', { className: 'change' }, el('div', {}, el('small', { textContent: t('inPainter') }), before), el('div', {}, el('small', { textContent: t('inTc') }), after))
 }
 function effectText(e) {
   const fate = fateOf(e, false)
+  if (e.place === 'mask' && $('noPainter').checked) {
+    if (e.type === 'PaintEffect') return t('maskPaintT')
+    if (e.type === 'AnchorPointEffect') return t('editableT')
+    if (fate === 'pixels') return t('maskPixelsT')
+  }
   if (e.type === 'AnchorPointEffect') return t('anchorT')
   if (e.filter === 'Furbrush_Filter' && fate === 'editable') return t('furT')
   if (e.filter === 'baked_lighting_stylized' && fate === 'editable') return t('lightT')
@@ -268,7 +295,7 @@ $('keepEffects').onchange = () => {
   drawTree(); detail()
 }
 function drawMethod() { $('methodText').textContent = t($('noPainter').checked ? 'noPainterT' : 'withPainterT') }
-$('noPainter').onchange = $('withPainter').onchange = drawMethod
+$('noPainter').onchange = $('withPainter').onchange = () => { drawMethod(); drawTree(); detail() }
 $('meshMaps').onchange = () => { $('meshMapSize').disabled = !$('meshMaps').checked }
 $('convertProject').onclick = async () => {
   const sets = data.sets.filter(s => !skippedSets.has(s.name))
@@ -279,7 +306,7 @@ $('convertProject').onclick = async () => {
   const answer = await api.convert_project(source, { sets: sets.map(s => s.name), skipped: [...skipped].map(String), frozen: [...frozen].map(String), painter: $('withPainter').checked, meshMaps: $('meshMaps').checked, meshMapSize: $('meshMapSize').value, folder })
   if (answer.error) return fail(answer.error, 'project')
   const lines = [], tested = []
-  sets.forEach(s => walk(s.layers, l => l.effects.forEach(e => { if (e.fate !== 'pixels' && !frozen.has(e.uid) && answer.results[e.uid]) tested.push([l, e, answer.results[e.uid]]) })))
+  sets.forEach(s => walk(s.layers, l => l.effects.forEach(e => { if (planned(e) !== 'pixels' && !frozen.has(e.uid) && answer.results[e.uid]) tested.push([l, e, answer.results[e.uid]]) })))
   const kept = tested.filter(t => t[2] === 'editable'), lost = tested.filter(t => t[2] === 'pixels')
   lines.push(el('p', { className: 'editable', textContent: t('kept', { n: kept.length }) }))
   if (lost.length) lines.push(el('p', { className: 'pixels', textContent: t('lost', { list: [...new Set(lost.map(([l, e]) => `${l.name} › ${e.name}`))].join(', ') }) }))
@@ -288,8 +315,11 @@ $('convertProject').onclick = async () => {
 }
 function warningText(w) {
   let m
+  if (m = w.match(/^folder "(.*)": (.*) merged/)) return t('wPart', { name: m[1], list: m[2] })
   if (m = w.match(/^folder "(.*)": merged/)) return t('wMerged', { name: m[1] })
-  if (m = w.match(/^"(.*)": could not be computed without Painter and is only in "Painter result": (.*)$/)) return t('wResult', { list: `${m[1]} › ${m[2]}` })
+  if (m = w.match(/^"(.*)": could not be computed without Painter and is shown by "Painter result": (.*)$/)) return t('wResult', { list: `${m[1]} › ${m[2]}` })
+  if (m = w.match(/^masks without the actions that could not be computed: (.*)$/)) return t('wMask', { list: m[1] })
+  if (m = w.match(/^"(.*)": Painter saved (.*) half recomputed/)) return t('wHalf', { name: m[1], list: m[2] })
   if (m = w.match(/^channel "(.*)" became (.*)$/)) return t('wChannel', { name: m[1], new: m[2] })
   if (m = w.match(/^channel "(.*)": a blend mode/)) return t('wBlend', { name: m[1] })
   if (m = w.match(/^texture set "(.*)" was left out/)) return t('wSet', { name: m[1] })

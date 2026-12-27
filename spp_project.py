@@ -52,6 +52,9 @@ EFFECT_TYPES = {
 }
 
 
+COLOR_FORMATS = (0, 2, 4, 6, 8)  # of a channel in the document
+
+
 def blending(bit, blends):
     """(mode, opacity) of a channel in a list of DataBlending."""
     for blend in blends:
@@ -176,7 +179,7 @@ def layer_details(layer):
 
 def read_project(spp):
     """The same (details, document) as spp2tcraft.read_project."""
-    details = {"uv_tiles": {}, "layers": {}, "materials": {}, "is_directx": spp.is_directx}
+    details = {"uv_tiles": {}, "layers": {}, "materials": {}, "is_directx": spp.is_directx, "versions": spp.versions}
     document = {"materials": [], "modes": {}}
     for material in spp.materials:
         name = material["sceneMaterialName"]
@@ -202,5 +205,7 @@ def read_project(spp):
                 return found
 
             stacks.append({"channels": [names[bit] for bit in sorted(bits)], "bits": sorted(bits), "layers": [entry(layer) for layer in stack["stack"]["items"]]})
-        document["materials"].append({"name": name, "resolution": [1 << size for size in material["resolutionLog2"]], "stacks": stacks})
+        # Without the setting, a file is older than the sharp method
+        is_sharp = material.get("height2NormalMethod") == 1
+        document["materials"].append({"name": name, "resolution": [1 << size for size in material["resolutionLog2"]], "stacks": stacks, "is_sharp": is_sharp})
     return details, document
