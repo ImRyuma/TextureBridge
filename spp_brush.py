@@ -58,6 +58,7 @@ class Surface:
         if not own:
             raise Unsupported("the mesh does not use this texture set")
         self.positions, self.vertex_normals, self.uv, self.faces = self.join(own)
+        self.corners, self.view = np.ascontiguousarray(self.faces.T), {}  # the last view strokes were cast from
         pixel, points, normals, texel, face = self.rasterize(width, height)
         self.low = points.min(0) - 1e-6
         self.cell = max((points.max(0) - self.low).max() * 1.0001, 1e-6) / 1024
@@ -121,24 +122,34 @@ class Surface:
         texel = (np.linalg.norm(along_x, axis=1) + np.linalg.norm(along_y, axis=1)) / 2
         return (height - 1 - y % height) * width + x % width, points, n, texel[f], f
 
+    def seen(self, matrix):
+        """(position of the vertices in a view, their depth, lowest and highest corner of each triangle, whether it is in front)."""
+        key = None if matrix is None else matrix.tobytes()
+        if key not in self.view:
+            if matrix is None:
+                flat, w = self.uv, np.ones(len(self.uv))
+            else:
+                clip = self.positions @ matrix[:3, [0, 1, 3]] + matrix[3, [0, 1, 3]]
+                w = clip[:, 2]
+                flat = clip[:, :2] / np.where(w > 1e-9, w, 1)[:, None] * 0.5 + 0.5
+            a, b, c = (np.take(flat, corner, 0) for corner in self.corners)
+            in_front = np.take(w > 1e-9, self.corners)
+            box = np.minimum(np.minimum(a, b), c), np.maximum(np.maximum(a, b), c)
+            self.view = {key: (flat, w, *box, in_front[0] & in_front[1] & in_front[2])}
+        return self.view[key]
+
     def cast(self, points, matrix):
         """What viewport points (0..1, up) hit: face or -1, position, shading normal. matrix None: points are UV."""
-        positions, normals, uv, faces = self.positions, self.vertex_normals, self.uv, self.faces
+        positions, normals, faces = self.positions, self.vertex_normals, self.faces
         m = len(points)
         hit, best = np.full(m, -1), np.zeros(m)
         weights = np.zeros((m, 3))
-        if matrix is None:
-            flat, w = uv, np.ones(len(uv))
-        else:
-            clip = positions @ matrix[:3, [0, 1, 3]] + matrix[3, [0, 1, 3]]
-            w = clip[:, 2]
-            flat = clip[:, :2] / np.where(w > 1e-9, w, 1)[:, None] * 0.5 + 0.5
-        t = flat[faces]
+        flat, w, lowest, highest, in_front = self.seen(matrix)
         low, high = points.min(0), points.max(0)
-        near = (w[faces] > 1e-9).all(1) & (t.max(1) >= low).all(1) & (t.min(1) <= high).all(1)
+        near = in_front & (highest[:, 0] >= low[0]) & (highest[:, 1] >= low[1]) & (lowest[:, 0] <= high[0]) & (lowest[:, 1] <= high[1])
         ids = np.nonzero(near)[0]
         if len(ids):
-            t, iw = t[ids], 1 / w[faces[ids]]
+            t, iw = flat[faces[ids]], 1 / w[faces[ids]]
             grid = int(np.clip(np.sqrt(min(len(ids), m)), 1, 256))
             scale = grid / np.maximum(high - low, 1e-9)
             a, b = (np.clip(((v - low) * scale).astype(int), 0, grid - 1) for v in (t.min(1), t.max(1)))
@@ -374,15 +385,22 @@ def radius_of(action):
     return size if action["brush"]["brushSizeSpace"] == OBJECT else size / 2
 
 
+def view_of(seen):
+    return np.reshape(seen["viewMatrix"], (4, 4)) @ np.reshape(seen["projectionMatrix"], (4, 4))
+
+
 def filled(action, surface):
-    """[(color, pixels)] of the polygon fill tool."""
+    """[(color, pixels)] of the polygon fill tool; since Painter 12.2 the colors are in the sources of the action instead."""
     found = []
     for hit in action["hits"]:
         if hit["granularity"]:
             raise Unsupported("fill of more than triangles")
         if hit.get("paintThrough"):
             raise Unsupported("fill through the mesh")
-        matrix = np.linalg.inv(np.reshape(hit["projViewInvMatrix"], (4, 4))) if hit["viewType"] else None
+        matrix = None
+        if hit["viewType"]:
+            is_old = "projViewInvMatrix" in hit
+            matrix = np.linalg.inv(np.reshape(hit["projViewInvMatrix"], (4, 4))) if is_old else view_of(hit)
         if hit[""] == "DataDecalHitPunctual":
             faces = surface.cast(np.array([hit["position"]]), matrix)[0]
             faces = faces[faces >= 0]
@@ -390,7 +408,7 @@ def filled(action, surface):
             faces = surface.faces_in(np.array([hit["position0"], hit["position1"]]), matrix)
         if hit["duplicateCount"]:
             faces = np.append(faces, surface.mirrored(faces, np.reshape(hit["duplicateMatrix"], (4, 4))))
-        found.append((hit["color"], np.unique(surface.texel_pixel[np.isin(surface.texel_face, faces)])))
+        found.append((hit.get("color"), np.unique(surface.texel_pixel[np.isin(surface.texel_face, faces)])))
     return found
 
 
@@ -407,7 +425,7 @@ def stamps_of(actions, surface):
             points = np.array([point["position"] for point in stroke["points"]])
             matrix = None
             if stroke["viewType"]:
-                matrix = np.reshape(stroke["viewMatrix"], (4, 4)) @ np.reshape(stroke["projectionMatrix"], (4, 4))
+                matrix = view_of(stroke)
             if stroke["duplicateCount"] > 1:
                 raise Unsupported("radial symmetry")
             mirror = np.reshape(stroke["duplicateMatrix"], (4, 4)) if stroke["duplicateCount"] else None
@@ -472,7 +490,12 @@ def coverage(action, centres, normals, surface):
 def check_actions(actions):
     """Raise Unsupported when `render_paint` would, without the time it takes, except for a few cases found on the way."""
     for action in actions:
-        if not action["enabled"] or action[""] == "DataActionDecal":
+        if not action["enabled"]:
+            continue
+        if action[""] == "DataActionDecal":
+            sources = action.get("sources", [])
+            if any(s[""] != "DataSourceUniform" or s["opacity"] != 1 for s in sources) or action.get("opacity", 1) != 1 or action.get("blendingMode", 2) != 2:
+                raise Unsupported("polygon fill option")
             continue
         if action[""] not in ("DataActionPaint", "DataActionEraser"):
             raise Unsupported(action[""][len("DataAction"):].lower())
@@ -510,8 +533,10 @@ def render_paint(actions, size, below=None, surface=None, channels=None):
     for i, action in enumerate(actions):
         if action[""] == "DataActionDecal":
             for color, pixels in filled(action, surface):
-                for values, alpha in state.values():
-                    values[pixels], alpha[pixels] = color[:values.shape[1]], 1
+                for channel, (values, alpha) in state.items():
+                    chosen = color or next((s["color"] for s in action["sources"] if writes(s, channel)), None)
+                    if chosen:
+                        values[pixels], alpha[pixels] = chosen[:values.shape[1]], 1
             continue
         mine = slice(*np.searchsorted(index, [i, i + 1]))
         if mine.start == mine.stop:

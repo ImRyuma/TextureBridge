@@ -5,9 +5,10 @@ import re
 import struct
 from pathlib import Path
 
+import imagecodecs
 import numpy as np
 
-from spp2tcraft import TABLES, blend_mode, blends_alike, encode_mesh_map, encode_tiles, encode_values, furbrush_curve, levels_curve, light_map, tone_curve, uniform_value
+from spp2tcraft import TABLES, blend_mode, blends_alike, encode_mesh_map, encode_png, encode_tiles, encode_values, furbrush_curve, levels_curve, light_map, tone_curve, uniform_value
 
 # One half-covered sRGB texel in the second tile of the second row
 values = np.zeros((128, 192, 3), np.uint16)
@@ -75,6 +76,10 @@ assert not blends_alike("LinearDodge", "scalar", below, layer, 0.5, np.array([0.
 assert not blends_alike("Saturation", "color", below, layer, 1.0, layer)
 encoded = np.array([0, 10000, 65535])
 assert abs(encode_values(linear[encoded], "color").astype(int) - encoded).max() <= 1
+
+# An image of a single color, which numpy keeps as one repeated pixel
+flat = np.broadcast_to(np.uint16([65535, 0, 257]), (8, 8, 3)), np.broadcast_to(np.uint16(514), (8, 8))
+assert (imagecodecs.png_decode(encode_png(*flat)) == [255, 0, 1, 2]).all()
 
 # Every language has every text, with the same places to fill in
 texts = {path.stem: json.loads(path.read_text("utf-8")) for path in Path(__file__).with_name("lang").glob("*.json")}

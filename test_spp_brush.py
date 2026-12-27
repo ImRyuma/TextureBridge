@@ -94,6 +94,11 @@ def test_polygon_fill():
     hit = {"": "DataDecalHitPunctual", "granularity": 0, "paintThrough": 0, "position": (0.75, 0.25), "viewType": 0, "duplicateCount": 0, "color": (1, 1, 1)}
     image = render({"": "DataActionDecal", "enabled": 255, "hits": [hit]})
     assert image[127, 127] == 1 and image[0, 0] == 0 and abs(image.mean() - 0.5) < 0.01
+    # Since Painter 12.2 the color is in the action
+    del hit["color"]
+    source = {"": "DataSourceUniform", "channelTypes": 0, "color": (1, 1, 1), "opacity": 1}
+    fill = {"": "DataActionDecal", "enabled": 255, "hits": [hit], "sources": [source], "opacity": 1, "blendingMode": 2}
+    assert (render(fill) == image).all() and refused({**fill, "opacity": 0.5})
 
 
 def test_refuses_the_rest():

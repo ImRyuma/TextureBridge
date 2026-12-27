@@ -446,6 +446,11 @@ def encode_mesh_map(image, comps):
     return struct.pack("<4s5I", b"TCTX", 1, width, height, comps, 0) + values.tobytes()
 
 
+def encode_png(values, coverage):
+    pixels = np.dstack([values, coverage]) // 257
+    return imagecodecs.png_encode(pixels.astype(np.uint8, order="C"))  # it takes no other order
+
+
 def uniform_value(values, coverage, kind):
     """The one value of a fully covered constant image, or None."""
     if (coverage != 65535).any() or (values != values[0, 0]).any():
@@ -987,8 +992,7 @@ class Converter:
             for painter_id, (values, coverage) in images.items():
                 channel, file_id, _ = channels[painter_id]
                 sources[channel] = {"Image": {"name": f"{layer_id}_{file_id}.png"}}
-                pixels = (np.dstack([values, coverage]) // 257).astype(np.uint8)
-                self.write(f"resources/{layer_id}_{file_id}.png", imagecodecs.png_encode, pixels)
+                self.write(f"resources/{layer_id}_{file_id}.png", encode_png, values, coverage)
             layer["kind"] = {"Fill": {"sources": sources, "projection": UV_PROJECTION}}
         else:
             layer["kind"] = "Paint"

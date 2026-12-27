@@ -1,6 +1,7 @@
 """Read Substance 3D Painter projects (.spp) without Painter: layers, images, finished channels, mesh and baked maps.
 
 An .spp is an HDF5 file. Its document describes its own classes, so files of older versions load with the fields they have.
+The document has two encodings: up to Painter 10.0 every object repeats the description, later versions share it.
 """
 
 import json
@@ -48,6 +49,7 @@ FIXED_TYPES = {
     0x0E: ("<f4", 16),
     0x0F: ("<u8", 1),
     0x15: ("<u8", 1),
+    0x16: ("<u8", 2),
 }
 STRUCT_CODES = {"<f4": "f", "<i4": "i", "u1": "B", "<u4": "I", "<u8": "Q"}
 FIXED_STRUCTS = {kind: struct.Struct(f"<{count}{STRUCT_CODES[code]}") for kind, (code, count) in FIXED_TYPES.items()}
@@ -56,11 +58,59 @@ TEXT, STRUCTS, OBJECT, OBJECTS, OBJECT_2 = 0x10, 0x11, 0x12, 0x13, 0x14
 BULK_CLASSES = {"DataStrokeKey"}
 
 
+# What older versions named otherwise, or did not have: what Painter 12.0 writes when it opens their projects
+RENAMED_CLASSES = {"DataBrush": "DataBrushStamp"}
+RENAMED_FIELDS = {"DataActionFill": {"uvTransformation0": "uvTransformation"}, "Data2DTransformation": {"scale": "scaleFactors"}}
+PAINT_FIELDS = {"strokes3D": []}
+LAYER_FIELDS = {"enabledMeshList": [], "enabledMeshDefault": 255}
+ADDED_FIELDS = {
+    "Data2DTransformation": {"scaleMode": 0},
+    "DataActionClone": PAINT_FIELDS,
+    "DataActionEraser": PAINT_FIELDS,
+    "DataActionPaint": PAINT_FIELDS,
+    "DataActionSmudge": PAINT_FIELDS,
+    "DataActionFilterProcedural": {"perChannelBlending": [{"": "DataBlending", "blendingMode": 1, "channelTypes": 0xFFFFFFFFFFFFFFFF, "opacity": 1.0}]},
+    "DataBrushStamp": {"paintThrough": 0},
+    "DataLayerColor": LAYER_FIELDS,
+    "DataLayerGroup": LAYER_FIELDS,
+    "DataLayerInstance": LAYER_FIELDS,
+}
+
+
+def channel_mask(mask):
+    """Painter 12.2 numbers the channels, with the user channels from 64; before, they were the bits 14 to 21 of a mask."""
+    return mask & ~(0xFF << 14) & (1 << 64) - 1 | (mask >> 64 & 0xFF) << 14 | mask >> 72 << 72
+
+
+def upgraded(value):
+    """An object of any version as Painter 12.0 describes it."""
+    name = value[""] = RENAMED_CLASSES.get(value[""], value[""])
+    for old, new in RENAMED_FIELDS.get(name, {}).items():
+        if old in value:
+            value[new] = value.pop(old)
+    for field, default in ADDED_FIELDS.get(name, {}).items():
+        value.setdefault(field, default)
+    if name == "DataBitmap" and "colorSpaceOverride" not in value:
+        value["colorSpaceOverride"] = {key: value[key] for key in value if key.startswith("colorSpace")}
+    if name == "DataProceduralInputsSource" and "input" not in value:
+        value["input"] = value["inputs"][0]
+    # Painter 12.2
+    if isinstance(value.get("channelTypes"), tuple):
+        low, high = value["channelTypes"]
+        value["channelTypes"] = channel_mask(low | high << 64)
+    if name == "DataChannel" and "colorProfileOverride" in value:
+        value["type"] = channel_mask(1 << value["type"])
+        value["userIsColorManaged"] = value["colorProfileOverride"] != 2
+    if name == "DataReferenceBinding" and value["output"] == -1:
+        value["source"] = channel_mask(1 << value["source"])
+    if isinstance(value.get("sourceTransparent"), dict):
+        value["sourceTransparent"] = [value["sourceTransparent"]]
+    return value
+
+
 class DocumentReader:
     def __init__(self, data):
         self.data, self.at, self.classes = data, 20, []
-        if struct.unpack_from("<I", data)[0] != DOCUMENT_MAGIC:
-            raise ValueError("unknown format")
         self.root = self.object()
 
     def take(self, size):
@@ -110,7 +160,7 @@ class DocumentReader:
                 value[field] = self.structs()
             else:
                 raise ValueError(f"unknown type {kind:#x} of {name}.{field}")
-        return value
+        return upgraded(value)
 
     def structs(self):
         count = self.number()
@@ -123,6 +173,69 @@ class DocumentReader:
             dtype = np.dtype([(field, code, size) if size > 1 else (field, code) for field, (code, size) in ((f, FIXED_TYPES[k]) for f, k in fields)])
             return np.frombuffer(self.take(count * dtype.itemsize), dtype)
         return [self.fields(name, fields) for _ in range(count)]
+
+
+class OldDocumentReader(DocumentReader):
+    """The encoding up to Painter 10.0: each value follows its name and type, and each object its class name."""
+
+    def __init__(self, data):
+        self.data, self.at = data, 12
+        self.root = self.value()
+
+    def value(self):
+        kind = self.take(1)[0]
+        if kind in (OBJECT, OBJECT_2):
+            if self.take(1)[0] == 0xFF:
+                return None
+            end = self.number()  # a position in the data
+            value = {"": self.text()}
+            for _ in range(int.from_bytes(self.take(2), "little")):
+                field = self.text()
+                value[field] = self.value()
+            value = upgraded(value)
+        elif kind in (OBJECTS, STRUCTS):
+            end, count = self.number(), self.number()
+            value = self.bulk(end, count) if kind == STRUCTS and count else None
+            if value is None:
+                value = [self.value() for _ in range(count)]
+        elif kind == TEXT:
+            return self.text()
+        elif kind == 0x09:
+            return struct.unpack("<q", self.take(8))[0]
+        elif kind in FIXED_STRUCTS:
+            numbers = FIXED_STRUCTS[kind].unpack(self.take(FIXED_STRUCTS[kind].size))
+            return numbers if len(numbers) > 1 else numbers[0]
+        else:
+            raise ValueError(f"unknown type {kind:#x}")
+        if self.at != end:
+            raise ValueError(f"a value ends at {self.at} instead of {end}")
+        return value
+
+    def bulk(self, end, count):
+        """The items of a bulk class have the same fields, all of a fixed size, so the same layout."""
+        start = self.at
+        self.take(6)  # type, flag and end
+        if self.text() not in BULK_CLASSES:
+            self.at = start
+            return None
+        names, formats, offsets = [], [], []
+        for _ in range(int.from_bytes(self.take(2), "little")):
+            names.append(self.text())
+            kind = self.take(1)[0]
+            code, size = ("<i8", 1) if kind == 0x09 else FIXED_TYPES[kind]
+            formats.append((code, size) if size > 1 else code)
+            offsets.append(self.at - start)
+            self.take(np.dtype(formats[-1]).itemsize)
+        dtype = np.dtype({"names": names, "formats": formats, "offsets": offsets, "itemsize": self.at - start})
+        self.at = start
+        return np.frombuffer(self.take(count * dtype.itemsize), dtype)
+
+
+def read_document(data):
+    magic, encoding = struct.unpack_from("<2I", data)
+    if magic != DOCUMENT_MAGIC:
+        raise ValueError("unknown format")
+    return (DocumentReader if encoding else OldDocumentReader)(data).root
 
 
 # --- Images ----------------------------------------------------------------------------------
@@ -256,8 +369,6 @@ def decode_cached(data, is_data=False):
         raise ValueError(f"unknown format {header['internalFormat']:#x} {header['compression']}")
     dtype, components, one = CACHE_FORMATS[header["internalFormat"]]
     is_srgb = header["internalFormat"] == SRGB8
-    if components == 4 and not is_srgb and not is_data:
-        raise ValueError("colors in a linear format are not supported")
     blocks = []
     while at < len(data):
         size = struct.unpack_from(">I", data, at)[0]
@@ -274,6 +385,8 @@ def decode_cached(data, is_data=False):
         values[partial] = linear_to_srgb(found.clip(0, 1)) if is_srgb else found
     if is_srgb and is_data:
         values = srgb_to_linear(values).astype(np.float32)
+    elif components == 4 and not is_srgb and not is_data:  # colors of 16 or 32 bits are kept in linear light
+        values = linear_to_srgb(values.clip(0, 1)).astype(np.float32)
     return values, coverage
 
 
@@ -285,6 +398,7 @@ class SceneReader:
 
     def __init__(self, data):
         self.data, self.at = data, 512
+        self.has_metadata = struct.unpack_from("<I", data, 48)[0] > 5  # the minor version of the format
         shortened, compressed = struct.unpack_from("<2H", data, 60)
         if not data.startswith(b"ASSIMP.binary-dump") or shortened or compressed:
             raise ValueError("unknown format")
@@ -327,7 +441,7 @@ class SceneReader:
             self.at += 64 + 8  # the matrix, then counts that the lists repeat
             node["meshes"] = self.array("<u4", 1)[:, 0].tolist()
             node["children"] = [self.node() for _ in range(self.number())]
-            node["metadata"] = self.metadata()
+            node["metadata"] = self.metadata() if self.has_metadata else {}
             self.at = end
         return node
 
@@ -500,7 +614,7 @@ class SppFile:
     @cached_property
     def document(self):
         with reading("The document of the project"):
-            root = DocumentReader(self.read("paint/document.bin")).root
+            root = read_document(self.read("paint/document.bin"))
             if not isinstance(root["materials"], list):
                 raise ValueError("no texture sets")
             return root
@@ -554,6 +668,16 @@ class SppFile:
             raise SppError(f"{material['sceneMaterialName']} uses material layering, which is not supported")
         return f"texture-cache/{material['sceneMaterialUID']}/{tile_key(*(tile or (0, 0)))}"
 
+    @cached_property
+    def cache_version(self):
+        header = self.read("texture-cache/header")
+        with reading("The finished channels"):
+            return read_header(header)[0].get("version.minor", 0) if header else None
+
+    def cached_bit(self, number):
+        """The bit of a channel from what the cache calls it."""
+        return channel_mask(1 << number) if self.cache_version == 3 else number
+
     def cached(self, material, tile=None, bits=None):
         """{channel bit: (values, coverage)} as Painter last computed them; `tile` is (u, v), the first one by default,
         and `bits` the channels to read, all by default.
@@ -562,20 +686,22 @@ class SppFile:
         """
         folder = self.cache_folder(material, tile)
         with reading(folder):
-            names = [name for name in self.file.get(folder, ()) if name.isdigit() and (bits is None or int(name) in bits)]
+            names = {self.cached_bit(int(name)): name for name in self.file.get(folder, ()) if name.isdigit()}
         # Painter exports a user channel that is not color managed as linear data
         data = {NORMAL} | {c["type"] for c in material["stacks"][0]["channels"] if c["type"] in USER_CHANNELS and not c.get("userIsColorManaged")}
         channels = {}
-        for name in names:
-            with reading(f"{folder}/{name}"):
-                channels[int(name)] = decode_cached(self.read(f"{folder}/{name}"), int(name) in data)
+        for bit, name in names.items():
+            if bits is None or bit in bits:
+                with reading(f"{folder}/{name}"):
+                    channels[bit] = decode_cached(self.read(f"{folder}/{name}"), bit in data)
         return channels
 
     def is_current(self, material, bit, tile=None):
         """Whether Painter listed the channel when it saved: False when no visible layer writes it, even if an old one is cached."""
         data = self.read(f"{self.cache_folder(material, tile)}/list") or b""
         with reading("The list of cached channels"):
-            return any(channel == bit for _, _, channel in struct.iter_unpack(">QIQ", data))
+            entry = {0: ">QII", 1: ">QQ", 3: ">QQ"}.get(self.cache_version, ">QIQ")
+            return any(self.cached_bit(channel) == bit for *_, channel in struct.iter_unpack(entry, data))
 
     # Mesh
 

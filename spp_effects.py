@@ -6,6 +6,7 @@ Everything here was measured against Painter's own pixels, see VERIFIED. What wa
 
 import lzma
 import struct
+from concurrent.futures import ThreadPoolExecutor
 
 import imagecodecs
 import numpy as np
@@ -108,7 +109,8 @@ def placed(image, size, scale=(1, 1), rotation=0.0, offset=(0, 0), wrap=REPEAT, 
 
     result, drawn = np.empty((*size, image.shape[2]), np.float32), np.empty(size, np.float32)
     step = max(BAND // width, 1)
-    for start in range(0, height, step):
+
+    def draw(start):
         rows = slice(start, min(start + step, height))
         right = (np.arange(width) + 0.5)[None] / width - 0.5 - offset[0]
         up = 0.5 - (np.arange(rows.start, rows.stop) + 0.5)[:, None] / height - offset[1]
@@ -121,7 +123,7 @@ def placed(image, size, scale=(1, 1), rotation=0.0, offset=(0, 0), wrap=REPEAT, 
         if filtering == NEAREST:
             y, x = (np.floor(at * length).astype(int) % length for at, length in ((v, image.shape[0]), (u, image.shape[1])))
             result[rows] = image[image.shape[0] - 1 - y, x]
-            continue
+            return
         total = 0
         for x, y, weight in samples:
             for probe in range(probes):
@@ -130,6 +132,9 @@ def placed(image, size, scale=(1, 1), rotation=0.0, offset=(0, 0), wrap=REPEAT, 
                     if share:
                         total = total + bilinear(reduced, u + du, 1 - (v + dv), repeats) * np.float32(weight * share / probes)
         result[rows] = total
+
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(draw, range(0, height, step)))
     return result, drawn
 
 
@@ -762,7 +767,7 @@ def furbrush(mask, p, pattern):
 
 
 def filter_name(action):
-    if "procedural" in action:
+    if action.get("procedural"):
         return spp_project.substance_name(action["procedural"])
     return {"DataActionFilterLevels": "levels", "DataActionFilterCompareOp": "compare"}.get(action[""], action[""].removeprefix("DataAction").lower())
 
@@ -834,6 +839,8 @@ def apply_filter(action, content, bit, spp, material, read=nothing_to_read):
         return compared(action, values, read), alpha
     if "procedural" not in action:
         raise Unsupported(name)
+    if not action["procedural"]:  # no filter chosen yet
+        return content
     p = settings_of(action["procedural"])
     if name == FURBRUSH and p.keys() == FURBRUSH_SETTINGS and bit == MASK:
         after = furbrush(values, p, fur_pattern(action["procedural"], read)), alpha

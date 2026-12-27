@@ -2,7 +2,7 @@
 
 Converts Substance 3D files to [TextureCraft](https://github.com/storytold/texturecraft). A desktop app shows what each part becomes and lets you choose what to convert. **Painter projects convert without Substance 3D Painter.**
 
-> **Beta.** This is version 0.1.0. It works on the projects it was tested with, but yours may contain something new. Your files are only read, so nothing can happen to them. Please [report](https://github.com/ImRyuma/TextureBridge/issues) what looks wrong.
+> **Beta.** This is version 0.1.1. It works on the projects it was tested with, but yours may contain something new. Your files are only read, so nothing can happen to them. Please [report](https://github.com/ImRyuma/TextureBridge/issues) what looks wrong.
 
 | From | To | Needs Painter |
 |---|---|---|
@@ -30,7 +30,7 @@ You need TextureCraft 0.7 or later.
    They are not signed, so Windows may ask you to confirm the first start.
 2. Open TextureBridge and drop a file on it.
 
-Conversions were tested on Windows x64. On the other systems, the automatic builds check that the app starts and that its tests pass. Existing files are never overwritten.
+Projects saved by Painter from 2021 to 12.2 were tested. Conversions were tested on Windows x64. On the other systems, the automatic builds check that the app starts and that its tests pass. Existing files are never overwritten.
 
 The app speaks English, French, Spanish, German, Italian, Brazilian Portuguese, Russian, Japanese, Korean and Simplified Chinese. Corrections to `lang/*.json` are welcome.
 

@@ -122,8 +122,9 @@ class Renderer:
         mode, opacity = spp_project.blending(bit, layer["perChannelBlending"])
         return self.is_visible(layer) and mode != "Disable" and opacity > 0 and (layer["uid"], bit) not in self.left_out
 
-    def keep(self, key, compute):
-        key = (*key, frozenset(self.hidden), len(self.left_out))
+    def keep(self, key, compute, depends_on_layers=True):
+        if depends_on_layers:
+            key = (*key, frozenset(self.hidden), len(self.left_out))
         if key not in self.kept:
             value = compute()
             self.kept[key] = value
@@ -205,11 +206,20 @@ class Renderer:
         values, alpha = over((decoded(below[0], kind), below[1]), decoded(drawn[0], kind), drawn[1] * opacity, mode, kind)
         return encoded(values, kind), alpha
 
+    def anchor(self, source):
+        """The layer an anchor point is on, and where in it."""
+        uid = source["reference"]["source"]
+        if uid not in self.anchors:
+            raise spp_effects.Unsupported("missing anchor point")
+        return self.anchors[uid]
+
     def read(self, layer, what, which):
         """What a filter reads besides the image it changes, see spp_effects.apply_filter."""
         if what == "anchor":
-            anchored, place = self.anchors[which["reference"]["source"]]
-            found = (self.mask(anchored)[..., None], np.ones((1, 1), np.float32)) if place == "maskActions" else self.content(anchored, 1)
+            anchored, place = self.anchor(which)
+            bindings = which["reference"]["bindings"]
+            channel = bindings[0]["source"] if bindings else 1
+            found = (self.mask(anchored)[..., None], np.ones((1, 1), np.float32)) if place == "maskActions" else self.content(anchored, channel)
         elif what == "layer":
             found = self.content(layer, which)
         else:
@@ -245,12 +255,14 @@ class Renderer:
         if source[""] == "DataSourceReference":
             if bit == MASK:
                 return spp_effects.referenced(source, self.read(None, "anchor", source), bit)
-            layer, place = self.anchors[source["reference"]["source"]]
+            if any(binding["source"] != bit for binding in source["reference"]["bindings"]):
+                raise spp_effects.Unsupported("anchor point of another channel")
+            layer, place = self.anchor(source)
             limits = [value for key, value in sorted(source["levels"].items()) if isinstance(value, tuple)]
             if place == "maskActions" or source["alphaMatte"] or source["opacity"] != 1 or limits != [(1, 1, 1), (1, 1, 1), (0, 0, 0), (1, 1, 1), (0, 0, 0)]:
                 raise spp_effects.Unsupported("anchor point option")
             return self.content(layer, bit)
-        return shrunk(spp_effects.fill_source({**source, "action": action}, bit, size, self.spp))
+        return self.keep(("fill", source["uid"], bit), lambda: shrunk(spp_effects.fill_source({**source, "action": action}, bit, size, self.spp)), False)
 
     def below(self, layer, bit):
         """The stack under a layer."""

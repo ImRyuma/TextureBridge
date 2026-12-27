@@ -46,6 +46,7 @@ EFFECT_TYPES = {
     "DataActionFilterLevels": "LevelsEffect",
     "DataActionFilterCompareOp": "CompareMaskEffect",
     "DataActionFilterProcedural": "FilterEffect",
+    "DataActionFilterColorSelection": "ColorSelectionEffect",
     "DataActionGroup": "PaintEffect",
     "DataActionFill": "FillEffect",
 }
@@ -95,12 +96,18 @@ def furbrush_pattern(action):
 
 def default_name(action, kind):
     """What Painter calls an effect that was not renamed, in English."""
-    if "procedural" in action:
-        return substance_name(action["procedural"])
-    for source in action.get("sources", ()):
-        if "procedural" in source:
+    for source in (action, *action.get("sources", ())):
+        if source.get("procedural"):
             return substance_name(source["procedural"])
-    return {"AnchorPointEffect": "Anchor", "LevelsEffect": "Levels", "CompareMaskEffect": "Compare mask", "PaintEffect": "Paint"}.get(kind, "Fill")
+    return {
+        "AnchorPointEffect": "Anchor",
+        "LevelsEffect": "Levels",
+        "CompareMaskEffect": "Compare mask",
+        "PaintEffect": "Paint",
+        "FilterEffect": "Filter",
+        "GeneratorEffect": "Generator",
+        "ColorSelectionEffect": "Color selection",
+    }.get(kind, "Fill")
 
 
 def effects(actions):
@@ -111,7 +118,7 @@ def effects(actions):
             continue
         kind = "GeneratorEffect" if is_generator(action) else EFFECT_TYPES[action[""]]
         effect = {"uid": action["uid"], "type": kind, "name": action.get("label") or default_name(action, kind)}
-        if kind == "FilterEffect":
+        if kind == "FilterEffect" and action["procedural"]:  # none while no filter is chosen
             effect["filter"] = substance_name(action["procedural"])
             effect["parameters"] = tweaks(action["procedural"])
             if effect["filter"] == "Furbrush_Filter":

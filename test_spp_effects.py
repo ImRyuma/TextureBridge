@@ -146,4 +146,9 @@ assert refuses(filtered, "invert", gray, invert=1, unknown=2) and refuses(filter
 fur = {"invert": 0, "cutoff_high": 1.0, "cutoff_low": 0.0, "Fur_Strengh": 0.0, "Pattern_Hardness": 0.5, "Pattern_Peak": 0.3}
 assert close(filtered("Furbrush_Filter", gray, **fur)[0], gray)
 assert fx.filter_name(filter_action("blur")) == "blur"
+empty = {"": "DataActionFilterProcedural", "uid": 1, "procedural": None}  # no filter chosen yet
+content = np.zeros((2, 2, 1), np.float32), np.ones((2, 2), np.float32)
+assert fx.apply_filter(empty, content, fx.MASK, None, None) is content
+selection = {"": "DataActionFilterColorSelection", "uid": 2}
+assert [effect["name"] for effect in fx.spp_project.effects({"items": [None, empty, selection]})] == ["Filter", "Color selection"]
 print("ok")

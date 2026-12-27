@@ -31,10 +31,11 @@ class DocumentWriter:
         self.object(root)
 
     def class_(self, name, fields):
-        if name in self.classes:
-            self.data += struct.pack("<I", self.classes.index(name))
+        layout = name, [(field, kind) for field, kind, _ in fields]
+        if layout in self.classes:
+            self.data += struct.pack("<I", self.classes.index(layout))
             return
-        self.classes.append(name)
+        self.classes.append(layout)
         self.data += struct.pack("<I", 0xFFFFFFFF) + text(name) + struct.pack("<I", len(fields))
         for field, kind, _ in fields:
             self.data += text(field) + struct.pack("<I", kind)
@@ -104,14 +105,17 @@ def chunk(data):
     return struct.pack("<Q", len(data) + 8) + data
 
 
-def scene(name="mesh material", unit=100.0):
+def scene(name="mesh material", unit=100.0, minor=7):
     def array(values, code="f"):
         return struct.pack("<I", len(values)) + np.array(values, f"<{code}4").tobytes()
 
     identity = np.eye(4, dtype="<f4").tobytes()
     keys = ["ALG_PRE_NORMALIZATION_CENTER", "ALG_PRE_NORMALIZATION_RADIUS"]
     metadata = b"\1\0" + struct.pack("<I", 2) + b"".join(map(text, keys)) + struct.pack("<2I3fIf", 2, 5, 1, 2, 3, 3, 10)
-    child = chunk(text("quad") + identity + struct.pack("<5I", 0, 1, 1, 0, 0) + b"\0\0")
+    nothing = b"\0\0"
+    if minor < 6:
+        metadata = nothing = b""
+    child = chunk(text("quad") + identity + struct.pack("<5I", 0, 1, 1, 0, 0) + nothing)
     root = chunk(text("root") + identity + struct.pack("<4I", 1, 0, 0, 1) + child + metadata)
     corners = [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]]
     flat, along, up = [[0, 0, 1]] * 4, [[1, 0, 0]] * 4, [[0, -1, 0]] * 4
@@ -121,11 +125,42 @@ def scene(name="mesh material", unit=100.0):
     label = text(name) + b"\0"
     properties = [chunk(text("?mat.name") + struct.pack("<4I", 0, 0, 3, len(label)) + label), chunk(text("$mat.uid") + struct.pack("<4IQ", 0, 0, 5, 8, UID))]
     material = chunk(struct.pack("<I", 2) + b"".join(properties))
-    header = b"ASSIMP.binary-dump.".ljust(448, b"\0") + struct.pack("<f", unit) + b"\xcd" * 60
+    header = (b"ASSIMP.binary-dump.".ljust(44, b"\0") + struct.pack("<2I", 1, minor)).ljust(448, b"\0") + struct.pack("<f", unit) + b"\xcd" * 60
     return header + chunk(struct.pack("<I", 8) + root + struct.pack("<I", 1) + mesh + struct.pack("<I", 1) + material + bytes(16))
 
 
-def document(directx=0, extra=(), stacks=1, normal_url="/normal?version=aa.image"):
+class OldDocumentWriter:
+    """The encoding up to Painter 10.0."""
+
+    def __init__(self, root):
+        self.data = bytearray(struct.pack("<3I", spp_file.DOCUMENT_MAGIC, 0, 80))
+        self.value(0x12, root)
+
+    def value(self, kind, value):
+        self.data += bytes([kind])
+        if kind in (0x12, 0x14):
+            self.data += b"\0" if value else b"\xff"
+            if not value:
+                return
+        at = len(self.data)
+        if kind in (0x12, 0x14):
+            name, fields = value
+            self.data += bytes(4) + text(name) + struct.pack("<H", len(fields))
+            for field, field_kind, item in fields:
+                self.data += text(field)
+                self.value(field_kind, item)
+        elif kind in (0x11, 0x13):
+            self.data += bytes(4) + struct.pack("<I", len(value))
+            for item in value:
+                self.value(0x14 if kind == 0x11 else 0x12, item)
+        else:
+            fixed = spp_file.FIXED_STRUCTS.get(kind)
+            self.data += text(value) if kind == 0x10 else struct.pack("<q", value) if kind == 9 else fixed.pack(*np.atleast_1d(value).tolist())
+            return
+        struct.pack_into("<I", self.data, at, len(self.data))
+
+
+def document(directx=0, extra=(), stacks=1, normal_url="/normal?version=aa.image", writer=DocumentWriter):
     keys = [("DataStrokeKey", [("position", 2, (i, i + 0.5)), ("time", 1, i), ("type", 9, 0)]) for i in range(5)]
     channels = [("DataChannel", [("type", 0x15, bit), ("userIsColorManaged", 0xA, 0)]) for bit in (1, 1 << 14)]
     stack = ("DataMaterialStack", [("channels", 0x13, channels), ("keys", 0x11, keys)])
@@ -139,7 +174,7 @@ def document(directx=0, extra=(), stacks=1, normal_url="/normal?version=aa.image
         ("stacks", 0x13, [stack] * stacks),
     ]
     root = [("normalMapSyscoord", 9, directx), *extra, ("materials", 0x13, [("DataMaterial", material)])]
-    return bytes(DocumentWriter(("DataDocument", root)).data)
+    return bytes(writer(("DataDocument", root)).data)
 
 
 FOLDER = Path(tempfile.mkdtemp())
@@ -175,6 +210,47 @@ def test_document():
     # Fields that this program does not know, or that an older version did not have
     assert project(**{"paint/document.bin": document(1, extra=[("later", 3, (1, 2, 3)), ("nothing", 0x12, None)])}).document["later"] == (1, 2, 3)
     assert project(**{"paint/document.bin": document(1)}).is_directx
+
+
+def test_old_document():
+    brush = ("DataBrush", [("brushSize", 1, 0.5)])
+    fill = ("DataActionFill", [("uvTransformation0", 0x12, ("Data2DTransformation", [("scale", 2, (2, 4))]))])
+    extra = [("brush", 0x12, brush), ("fill", 0x12, fill), ("nothing", 0x12, None), ("layer", 0x12, ("DataLayerGroup", []))]
+    with project(**{"paint/document.bin": document(1, extra, writer=OldDocumentWriter)}) as old, project(**{"paint/document.bin": document(1, extra)}) as new:
+        keys = [spp.materials[0]["stacks"][0].pop("keys") for spp in (old, new)]
+        assert old.document == new.document and old.is_directx
+        assert all((keys[0][name] == keys[1][name]).all() for name in ("position", "time", "type")) and len(keys[0]) == 5
+        found = old.document
+    # Old names and missing fields read as Painter 12 writes them
+    assert found["brush"][""] == "DataBrushStamp" and found["layer"]["enabledMeshList"] == [] and found["layer"]["enabledMeshDefault"]
+    assert found["fill"]["uvTransformation"]["scaleFactors"] == (2, 4) and found["fill"]["uvTransformation"]["scaleMode"] == 0
+    good = document(writer=OldDocumentWriter)
+    for size in (12, 60, len(good) - 9):
+        fails("The document of the project cannot be read", lambda size=size: project(**{"paint/document.bin": good[:size]}).document)
+
+
+def test_document_of_12_2():
+    everything = 2**64 - 1
+    fields = [
+        ("fill", 0x12, ("DataActionFill", [("channelTypes", 0x16, (1 | 1 << 22, 0b101))])),
+        ("all", 0x12, ("DataBlending", [("channelTypes", 0x16, (everything, everything))])),
+        ("roughness", 0x12, ("DataChannel", [("type", 9, 7), ("colorProfileOverride", 9, 0)])),
+        ("user1", 0x12, ("DataChannel", [("type", 9, 65), ("colorProfileOverride", 9, 2)])),
+        ("anchor", 0x12, ("DataReferenceBinding", [("output", 9, -1), ("source", 9, 64)])),
+        ("paint", 0x12, ("DataActionPaint", [("sourceTransparent", 0x12, ("DataSourceUniform", [("opacity", 1, 1)]))])),
+    ]
+    folder = f"texture-cache/{UID}/{tile_key(0, 0)}"
+    pixels = cached(np.zeros((1, 1, 2), np.uint8), 0x822B)
+    parts = {f"{folder}/7": pixels, f"{folder}/65": pixels, f"{folder}/list": struct.pack(">4Q", 0, 7, 0, 65), "texture-cache/header": qt_map(**{"version.minor": 3})}
+    with project(**{"paint/document.bin": document(extra=fields), **parts}) as spp:
+        found = spp.document
+        assert found["fill"]["channelTypes"] == 1 | 1 << 22 | 1 << 14 | 1 << 16
+        assert all(found["all"]["channelTypes"] >> bit & 1 for bit in (0, 14, 21, 63, 72))
+        assert found["roughness"]["type"] == 1 << 7 and found["roughness"]["userIsColorManaged"]
+        assert found["user1"]["type"] == 1 << 15 and not found["user1"]["userIsColorManaged"]
+        assert found["anchor"]["source"] == 1 << 14 and found["paint"]["sourceTransparent"][0]["opacity"] == 1
+        assert set(spp.cached(spp.materials[0])) == {1 << 7, 1 << 15}
+        assert spp.is_current(spp.materials[0], 1 << 15) and not spp.is_current(spp.materials[0], 1)
 
 
 def test_damaged():
@@ -243,9 +319,15 @@ def test_cached():
     assert np.allclose(channels[1 << 14][0][1, 0], [1, 0, 0.5028], atol=1e-3)  # user channels are data
     assert channels[2][0].ravel().tolist() == [0.5, 2]
     assert spp.is_current(material, 1) and not spp.is_current(material, 2)
+    # The list of older versions
+    tile = int(tile_key(0, 0))
+    for header, listed in (({"version": 3}, struct.pack(">QII", 0, tile, 1)), ({"version": 3, "version.minor": 1}, struct.pack(">4Q", 0, 1, 0, 1 << 22))):
+        old = project(**{"texture-cache/header": qt_map(**header), f"{folder}/list": listed})
+        assert old.is_current(material, 1) and not old.is_current(material, 2)
     assert list(spp.cached(material, bits={2})) == [2]
     assert spp.cached(material, (1, 0)) == {} and not spp.is_current(material, 1, (1, 0))
-    fails("linear format", lambda: project(**{f"{folder}/1": cached(np.zeros((1, 1, 4), "<f2"), 0x881A)}).cached(material))
+    deep = project(**{f"{folder}/1": cached(np.array([[[0.5, 0, 1, 1]]], "<f2"), 0x881A)}).cached(material)[1][0]
+    assert np.allclose(deep, [[[188 / 255, 0, 1]]], atol=0.002)
     assert project(**{f"{folder}/{NORMAL}": cached(np.ones((1, 1, 4), "<f2"), 0x881A)}).cached(material)[NORMAL][0].max() == 1
     layered = project(**{"paint/document.bin": document(stacks=2)})
     fails("material layering", lambda: layered.cached(layered.materials[0]))
@@ -265,6 +347,7 @@ def test_baked_maps():
 def test_mesh():
     glb, names = project(**{"paint/scene.assbin": scene()}).mesh()
     assert names == ["renamed"]
+    assert project(**{"paint/scene.assbin": scene(minor=5)}).mesh()[1] == ["renamed"]  # nodes without metadata
     size = struct.unpack_from("<I", glb, 12)[0]
     gltf, data = json.loads(glb[20 : 20 + size]), glb[28 + size :]
     assert struct.unpack_from("<I", glb, 8)[0] == len(glb) and gltf["materials"][0]["name"] == "mesh material"
