@@ -14,6 +14,8 @@ import h5py
 import imagecodecs
 import numpy as np
 
+from spp_stack import THREADS
+
 
 class SppError(Exception):
     pass
@@ -64,6 +66,7 @@ RENAMED_FIELDS = {"DataActionFill": {"uvTransformation0": "uvTransformation"}, "
 PAINT_FIELDS = {"strokes3D": []}
 LAYER_FIELDS = {"enabledMeshList": [], "enabledMeshDefault": 255}
 ADDED_FIELDS = {
+    "DataActionFill": {"cylinderCullingAngle": 1.0, "cylinderHideCaps": 0},
     "Data2DTransformation": {"scaleMode": 0},
     "DataActionClone": PAINT_FIELDS,
     "DataActionEraser": PAINT_FIELDS,
@@ -98,6 +101,8 @@ def upgraded(value):
     if isinstance(value.get("channelTypes"), tuple):
         low, high = value["channelTypes"]
         value["channelTypes"] = channel_mask(low | high << 64)
+        if name == "DataActionFilterCompareOp":
+            value["layerChannel"] = channel_mask(1 << value["layerChannel"]) if value["layerChannel"] >= 0 else 0
     if name == "DataChannel" and "colorProfileOverride" in value:
         value["type"] = channel_mask(1 << value["type"])
         value["userIsColorManaged"] = value["colorProfileOverride"] != 2
@@ -106,6 +111,36 @@ def upgraded(value):
     if isinstance(value.get("sourceTransparent"), dict):
         value["sourceTransparent"] = [value["sourceTransparent"]]
     return value
+
+
+def joined_stacks(material):
+    """The stacks of a texture set with material layering as one: the others are hidden folders over the first."""
+    first, *others = material["stacks"]
+    for stack in others:
+        if not any(shows_something(layer) for layer in stack["stack"]["items"]):  # Painter fills each new one with an empty layer
+            continue
+        blending = [{"": "DataBlending", "blendingMode": 2, "channelTypes": (1 << 64) - 1, "opacity": 1.0}]
+        folder = {"": "DataLayerGroup", "uid": stack["uid"], "label": stack["label"] or "Stack", "enabled": 0, "actions": {"items": []}, "subStack": stack["stack"]}
+        folder |= {"maskActions": None, "maskEnabled": 0, "maskInitial": 1.0, "perChannelBlending": blending, **LAYER_FIELDS}
+        first["stack"]["items"].append(folder)
+        known = {channel["type"] for channel in first["channels"]}
+        first["channels"] += [channel for channel in stack["channels"] if channel["type"] not in known]
+        material.setdefault("joinedStacks", []).append(folder["label"])
+    material["stacks"] = [first]
+
+
+def shows_something(layer):
+    actions = (layer.get("actions") or {"items": []})["items"]
+    return layer[""] != "DataLayerColor" or any(action[""] != "DataActionGroup" or action["subStack"]["items"] for action in actions)
+
+
+def without_lone_tile(material):
+    """A texture set whose UV tiles are only the usual UV square is one without UV tiles."""
+    tiles = material.get("uvTiles") or []
+    if material.get("useUVTiles") and [tuple(tile["indices"]) for tile in tiles] == [(0, 0)]:
+        material["useUVTiles"] = 0
+        if tiles[0]["resolutionOverridden"]:
+            material["resolutionLog2"] = tiles[0]["resolutionLog2"]
 
 
 class DocumentReader:
@@ -320,7 +355,7 @@ def decode_image(data):
             if part.shape[2] < components:  # an opaque image is stored without its alpha
                 pixels[top:bottom, left:right, -1] = np.iinfo(dtype).max
 
-        with ThreadPoolExecutor(4) as pool:
+        with ThreadPoolExecutor(THREADS) as pool:
             list(pool.map(decode, tiles))
     else:
         raise ValueError(f"unknown compression {compression} of {header['format']}")
@@ -410,6 +445,14 @@ class SceneReader:
             self.meshes = [self.mesh() for _ in range(self.number())]
             self.materials = [self.material() for _ in range(self.number())]
             self.at = end  # animations, lights and cameras
+
+    @property
+    def normalization(self):
+        """The center and radius the vertices were divided by."""
+        placement = self.root["metadata"]
+        if "ALG_PRE_NORMALIZATION_RADIUS" in placement and "ALG_PRE_NORMALIZATION_CENTER" in placement:
+            return np.frombuffer(placement["ALG_PRE_NORMALIZATION_CENTER"], "<f4"), np.frombuffer(placement["ALG_PRE_NORMALIZATION_RADIUS"], "<f4")[0]
+        return np.zeros(3, "<f4"), np.float32(1)
 
     @contextmanager
     def chunk(self):
@@ -507,11 +550,7 @@ def pack_scene(scene):
 
     The vertices of an .spp are already placed in the scene, then normalized to a unit sphere.
     """
-    placement = scene.root["metadata"]
-    center, radius = np.zeros(3, "<f4"), np.float32(1)
-    if "ALG_PRE_NORMALIZATION_RADIUS" in placement and "ALG_PRE_NORMALIZATION_CENTER" in placement:
-        center = np.frombuffer(placement["ALG_PRE_NORMALIZATION_CENTER"], "<f4")
-        radius = np.frombuffer(placement["ALG_PRE_NORMALIZATION_RADIUS"], "<f4")[0]
+    center, radius = scene.normalization
     nodes, meshes, accessors, views, binary, order = [], [], [], [], [], []
 
     def store(values, kind, target, **more):
@@ -584,12 +623,17 @@ BAKED_USAGES = {
     3: "world_space_normals",
     4: "position",
     5: "thickness",
+    6: "height",
+    7: "bent_normals",
 }
-COLOR_MAPS = {"normal_base", "id", "world_space_normals", "position"}
+MISSING_MAP = "resourcealias:"  # a mesh map that is not baked, see SppFile.missing_map
+COLOR_MAPS = {"normal_base", "id", "world_space_normals", "position", "bent_normals"}
 
 
 class SppFile:
     """An open project. Everything is read on demand and raises SppError when it cannot be."""
+
+    tile = 0, 0  # the UV tile that images are read for, of those that have several
 
     def __init__(self, path):
         with reading("The project"):
@@ -617,6 +661,9 @@ class SppFile:
             root = read_document(self.read("paint/document.bin"))
             if not isinstance(root["materials"], list):
                 raise ValueError("no texture sets")
+            for material in root["materials"]:
+                joined_stacks(material)
+                without_lone_tile(material)
             return root
 
     @property
@@ -629,6 +676,12 @@ class SppFile:
         if kind not in (0, 1):
             raise SppError(f"unknown normal map format {kind}")
         return kind == 1
+
+    @property
+    def has_other_colors(self):
+        """Whether the project has a color management of its own: all is read as sRGB, which only Painter's own configuration is."""
+        chosen = self.document.get("colorManagementOCIO") or {}
+        return bool(self.document.get("colorManagementWorkflow")) and chosen.get("colorConfigFilepath") != "ocio/substance"
 
     @cached_property
     def versions(self):
@@ -664,9 +717,17 @@ class SppFile:
         with reading("The resources"):
             return list(self.file.get("resources", ()))
 
-    def image(self, url_or_sha, tile=(0, 0)):
+    @cached_property
+    def missing_map(self):
+        """What Painter reads instead of a mesh map that is not baked: white in the textures saved by Painter 11 and before, black since 12."""
+        return 255 if int((self.versions["saved"] or "0").split(".")[0]) < 12 else 0
+
+    def image(self, url_or_sha, tile=None):
         """(pixels, header) of an embedded image, top row first; `tile` picks the UV tile of an image that has several."""
+        tile = tile or self.tile
         data = self.resource(url_or_sha)
+        if data is None and url_or_sha.startswith(MISSING_MAP):
+            return np.full((1, 1, 1), self.missing_map, np.uint8), {"color_space": None, "alpha": None}
         if data is None:
             raise SppError(f"the image {url_or_sha} is not in the project")
         with reading(f"The image {url_or_sha}"):
@@ -681,8 +742,6 @@ class SppFile:
     # Finished channels
 
     def cache_folder(self, material, tile):
-        if len(material["stacks"]) != 1:
-            raise SppError(f"{material['sceneMaterialName']} uses material layering, which is not supported")
         return f"texture-cache/{material['sceneMaterialUID']}/{tile_key(*(tile or (0, 0)))}"
 
     @cached_property
@@ -717,8 +776,14 @@ class SppFile:
         """Whether Painter listed the channel when it saved: False when no visible layer writes it, even if an old one is cached."""
         data = self.read(f"{self.cache_folder(material, tile)}/list") or b""
         with reading("The list of cached channels"):
-            entry = {0: ">QII", 1: ">QQ", 3: ">QQ"}.get(self.cache_version, ">QIQ")
-            return any(self.cached_bit(channel) == bit for *_, channel in struct.iter_unpack(entry, data))
+            entry, at = struct.Struct({0: ">QII", 1: ">QQ", 3: ">QQ"}.get(self.cache_version, ">QIQ")), 0
+            while at < len(data):
+                length = max(0, *struct.unpack_from(">i", data, at))  # of the name of the stack, the first one has none
+                at += length
+                if self.cached_bit(entry.unpack_from(data, at)[-1]) == bit and not length:
+                    return True
+                at += entry.size
+            return False
 
     # Mesh
 

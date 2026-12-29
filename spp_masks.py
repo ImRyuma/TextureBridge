@@ -8,11 +8,17 @@ effects above them in the same mask. All of this was measured with texturecraft-
 import numpy as np
 
 import spp_effects
+import spp_fills
+import spp_filters
 import spp_generators
 import spp_offline
 import spp_project
+import spp_twins
 from spp2tcraft import CHANNELS, MESH_MAPS, UV_PROJECTION, blend_mode, encode_tiles, furbrush_curve, levels_curve, soft_light, tone_curve
+from spp_file import BAKED_USAGES
+from spp_fills import alike
 from spp_stack import BLENDS
+from spp_twins import box_blurred
 
 MASK = spp_effects.MASK
 GRAY = np.float32([0.3, 0.59, 0.11])  # of a color, for TextureCraft
@@ -21,21 +27,13 @@ NOTHING = {"uid": None, "enabled": 0}
 # An effect that reads neither the neighbors of a pixel nor another image is found as a curve of all the grays
 CURVES = {"levels", "invert", "clamp", "contrast_luminosity", "histogram_scan", "gradient", "grayscale_conversion", spp_effects.FURBRUSH}
 THRESHOLDS = ("greater", "greaterOrEqual", "lower", "lowerOrEqual")
-WRAPS = {spp_effects.REPEAT: "Repeat", spp_effects.NO_REPEAT: "None", spp_effects.REPEAT_U: "RepeatHorizontally", spp_effects.REPEAT_V: "RepeatVertically"}
-IMAGE_MEMORY = 2 << 30  # TextureCraft holds every texel of an image fill in 16 bytes
-TWINS = {*CURVES, "threshold", "smoothstep", "blur"}
-GENERATORS = {"light", "mg_ambient_occlusion"}
+TWINS = {*CURVES, "threshold", "smoothstep", "blur", "color selection"}
+GENERATORS = {"light", "mg_ambient_occlusion", "mg_curvature", "mg_position", "mg_mask_editor", "mg_uv_border_distance", "3d_linear_gradient"}
 NEUTRAL = {"level": 0.5, "softness": 0.25, "noise_amount": 0.0, "noise_scale": 8.0, "seed": 7, "direction": [0.0, 1.0, 0.0], "invert": False}
 
 
 def u16(values):
     return (np.clip(values, 0, 1) * 65535 + 0.5).astype(np.uint16)
-
-
-def alike(a, b, most=0.01):
-    """Whether two images differ by less than half a level of 255 on average, and `most` nearly everywhere."""
-    gap = np.abs(a - b)
-    return gap.mean() <= most / 5 and (gap > most).mean() <= 0.005
 
 
 # The modes that Painter computes another way
@@ -58,55 +56,6 @@ def composed(below, drawn, mode, opacity):
     return below + (blended(below, drawn[0], mode) - below) * drawn[1][..., None] * opacity
 
 
-def place_of(action):
-    """The UV projection of a fill as TextureCraft writes it, from the top left instead of the middle, v down."""
-    placed = action["uvTransformation"]
-    (across, up), (right, high) = placed["scaleFactors"], placed["translation"]
-    cosine, sine = np.cos(placed["rotation"]), np.sin(placed["rotation"])
-    offset = 0.5 - across * (cosine * (0.5 + right) - sine * (0.5 - high)), 0.5 - up * (sine * (0.5 + right) + cosine * (0.5 - high))
-    return {"scale": [across, up], "rotation": float(np.degrees(placed["rotation"])), "offset": [float(v) for v in offset]}
-
-
-def shown_image(image, place, size, wrap, filtering, step=1):
-    """(values, coverage) of an image in a mask of TextureCraft, one row out of `step`."""
-    height, width = size
-    x, y = ((np.arange(length)[::by] + 0.5) / length for length, by in ((width, 1), (height, step)))
-    x, y = x[None], y[:, None]
-    (across, down), angle = place["scale"], np.radians(place["rotation"])
-    cosine, sine = np.cos(angle), np.sin(angle)
-    u, v = (x * cosine - y * sine) * across + place["offset"][0], (x * sine + y * cosine) * down + place["offset"][1]
-    repeats = wrap in ("Repeat", "RepeatHorizontally"), wrap in ("Repeat", "RepeatVertically")
-    inside = np.ones(u.shape, np.float32)
-    for at, is_repeated in zip((u, v), repeats):
-        if not is_repeated:
-            inside[(at < 0) | (at >= 1)] = 0
-    texels = np.array([[cosine * across, sine * down], [sine * across, cosine * down]]) * image.shape[1::-1] / np.array([[width], [height]])
-    level = np.log2(max(np.hypot(*texels.T).max(), 1)) if filtering == "BilinearHq" else 0
-    for _ in range(int(level)):
-        image = halved(image)
-    result = spp_effects.bilinear(image, u, v, repeats)
-    if level % 1 > 1e-6:
-        result += (spp_effects.bilinear(halved(image), u, v, repeats) - result) * np.float32(level % 1)
-    return result, inside
-
-
-def halved(image):
-    for axis in (0, 1):
-        image = spp_effects.box_reduced(image, axis, max(image.shape[axis] // 2, 1))
-    return image
-
-
-def box_blurred(x, radius, wrap):
-    """TextureCraft's blur: three boxes along each axis, black around the image unless it repeats."""
-    taps = 2 * radius + 1
-    for axis in (1, 0):
-        x = np.moveaxis(x, axis, 0)
-        x = np.pad(x, ((3 * radius, 3 * radius), *((0, 0),) * (x.ndim - 1)), "wrap" if wrap else "constant")
-        for _ in range(3):
-            sums = np.concatenate([np.zeros_like(x[:1], np.float64), np.cumsum(x, 0, np.float64)])
-            x = ((sums[taps:] - sums[:-taps]) / taps).astype(np.float32)
-        x = np.moveaxis(x, 0, axis)
-    return x
 
 
 def fate(action):
@@ -117,8 +66,6 @@ def fate(action):
     if name != "DataActionFill":
         return "test" if spp_effects.filter_name(action) in TWINS else "pixels"
     source = action["sources"][0] if action["sources"] else {"": "DataSourceUniform"}
-    if source[""] == "DataSourceProcedural":
-        return "test" if spp_project.substance_name(source["procedural"]) in GENERATORS else "pixels"
     return "editable" if source[""] == "DataSourceUniform" else "test"
 
 
@@ -129,9 +76,11 @@ class MaskBuilder:
         self.converter, self.renderer, self.layer = converter, converter.renderer, layer
         self.material = self.renderer.materials[layer["uid"]]
         self.size = self.renderer.size(self.material)
+        self.grid, self.tile_size = spp_project.grid_of(self.material), spp_project.tile_size(self.material)[::-1]
         self.effects, self.missing = [], []
         self.image = np.full((1, 1, 1), layer["maskInitial"], np.float32), np.ones((1, 1), np.float32)
         self.overflows = False  # what the effects give so far leaves 0..1
+        self.close = None  # a live fill that is nearly the one being converted
         self.items = layer["maskActions"]["items"]
         if layer["maskInitial"] not in (0, 1):
             self.add("Fill", self.fill({"Uniform": [layer["maskInitial"]] * 3}))
@@ -143,8 +92,20 @@ class MaskBuilder:
     def build(self):
         for position, action in enumerate(self.items):
             self.convert(action, position)
+        is_enabled = bool(self.layer["maskEnabled"])
+        if (self.layer["uid"], MASK) in self.renderer.recovered:
+            before, target = self.value, self.renderer.mask(self.layer)[..., None]
+            self.pixels(spp_offline.RESULT_NAME, before, target)
+            self.image = target, np.ones((1, 1), np.float32)
         covers_all = float(self.value.min()) > 1 - CHANGED
-        return {"enabled": bool(self.layer["maskEnabled"]), "background": "White" if self.layer["maskInitial"] == 1 else "Black", "effects": self.effects}, covers_all
+        if self.converter.on_some_tiles(self.layer):  # TextureCraft has no such setting
+            if not is_enabled:
+                is_enabled, self.effects = True, [{**effect, "visible": False} for effect in self.effects]
+                if self.layer["maskInitial"] != 1:
+                    self.add("White", self.fill({"Uniform": [1.0] * 3}))
+            self.paint("UV tile mask", np.zeros((1, 1, 1), np.float32), 1 - self.renderer.tile_mask(self.layer))
+            covers_all = False
+        return {"enabled": is_enabled, "background": "White" if self.layer["maskInitial"] == 1 else "Black", "effects": self.effects}, covers_all
 
     def fill(self, source, projection=UV_PROJECTION, **more):
         return {"Fill": {"source": source, "projection": projection, **more}}
@@ -179,7 +140,9 @@ class MaskBuilder:
             image = self.after(action, position)
             drawn = self.renderer.actions(self.layer, [{**action, "perChannelBlending": []}], MASK, None) if is_drawn else None
         except Exception as error:  # reported with the texture set, like the layers that cannot be computed
-            self.add(f"{name} (not computed)", "Paint", visible=False)
+            mode, opacity = spp_offline.effect_blending(action, MASK) if position else ("Normal", 1.0)
+            if not self.hidden_twin(name, action, "Normal" if mode == "Passthrough" else blend_mode(mode), opacity, not position):
+                self.add(f"{name} (not computed)", "Paint", visible=False)
             self.converter.results[action["uid"]] = "pixels"
             if is_shown:
                 self.missing.append(f"{name} ({spp_offline.reason_of(error)})")
@@ -196,6 +159,8 @@ class MaskBuilder:
             is_live = action["uid"] not in self.converter.choices.frozen and self.filter(name, action, position, before, target, *blending)
             if not is_live:
                 self.pixels(name, before, target)
+                if close := self.close_filter(action):
+                    self.add(f"{name} (live, close)", close, visible=False)
         for effect in self.effects[first:]:
             effect["visible"] &= is_shown
         self.converter.results[action["uid"]] = "editable" if is_live else "pixels"
@@ -230,9 +195,24 @@ class MaskBuilder:
             if action["uid"] not in self.converter.choices.frozen and self.live_fill(name, action, drawn, mode, opacity, covers_all):
                 return True
             self.paint(name, *drawn, mode, opacity)
+            if self.close:
+                self.add(f"{name} (live, close)", self.close, mode, opacity, visible=False)
+                self.close = None
+            self.hidden_twin(name, action, mode, opacity, covers_all)
             return False
         self.paint(name, *drawn, mode, opacity)
         return True
+
+    def hidden_twin(self, name, action, mode, opacity, covers_all):
+        """Beside the pixels of a generator, the one of TextureCraft with the nearest settings, to work on the mask again."""
+        source = action["sources"][0] if action[""] == "DataActionFill" and action["sources"] else {"": None}
+        if source[""] != "DataSourceProcedural":
+            return False
+        effects, _ = self.twin(source["procedural"], covers_all)
+        if effects:
+            self.converter.twins += 1
+            self.add_twin(name, effects, mode, opacity, False)
+        return bool(effects)
 
     def live_fill(self, name, action, drawn, mode, opacity, covers_all):
         source = action["sources"][0]
@@ -247,8 +227,12 @@ class MaskBuilder:
             return self.live_generator(name, source["procedural"], drawn[0], mode, opacity, covers_all)
         if drawn[0].size == 1 and drawn[1].min() == 1:
             return bool(self.add(name, self.fill({"Uniform": [float(drawn[0].flat[0])] * 3}), mode, opacity))
-        found = self.live_image(action, source, drawn)
-        return found and bool(self.add(name, found, mode, opacity))
+        if source[""] == "DataSourceUniform":
+            live = spp_fills.live_color(self.converter, action, np.broadcast_to(drawn[1], self.size))
+            found = live and self.fill({"Uniform": [float(drawn[0].flat[0])] * 3}, live["projection"], sampling=live["sampling"])
+        else:
+            found = self.live_image(action, source, drawn)
+        return bool(found and self.add(name, found, mode, opacity))
 
     def live_anchor(self, source, values, has_levels=False):
         """(an anchor point as a source, the levels it needs above it or None) when TextureCraft reads the same grays, or (None, None)."""
@@ -262,7 +246,7 @@ class MaskBuilder:
         else:
             bit = spp_effects.anchored_channel(source, MASK)
             known, content = CHANNELS.get(spp_project.CHANNEL_NAMES.get(bit, "").lower()), self.renderer.content(layer, bit)
-            if not known or content is None:
+            if not known or content is None or known[0] not in self.converter.anchor_channels.get(uid, (known[0],)):
                 return None, None
             channel, gray = known[0], spp_offline.decoded(content[0], known[2])
             gray = (gray if gray.shape[-1] == 1 else (gray @ GRAY)[..., None]) * content[1][..., None]
@@ -278,35 +262,14 @@ class MaskBuilder:
         return (found, curve) if curve else (None, None)
 
     def live_image(self, action, source, drawn):
-        spp, size = self.renderer.spp, self.size
-        wrap, scale = WRAPS.get(action["uvSamplingWrap"]), action["uvTransformation"]["scaleFactors"]
-        if source[""] == "DataSourceBitmap":
-            pixels, alpha = spp_effects.read_image(source["bitmap"], spp)
-            space = spp_effects.color_space(source["bitmap"])
-            pixels, key = spp_effects.as_channel(pixels, "scalar", space), (source["bitmap"]["urlToBitmapRes"], space)
-            if alpha.min() < 1:  # which image fills of masks ignore
-                return None
-        else:
-            try:
-                pixels, key = spp_effects.substance_image(source["procedural"], size, spp).mean(-1, keepdims=True), (source["uid"],)
-            except spp_effects.Unsupported:  # a pattern computed another way
-                return None
-        # Not more texels than the texture set shows: one tile as Painter draws it, or the image itself
-        shown = [round(length / abs(times)) if times else 0 for length, times in zip(size, scale[::-1])]
-        is_whole = all(length and abs(length * abs(times) - full) < 1e-3 for length, times, full in zip(shown, scale[::-1], size))
-        candidates = [pixels]
-        if is_whole and shown[0] <= pixels.shape[0] and shown[1] <= pixels.shape[1] and not action["uvTransformation"]["rotation"]:
-            candidates.insert(0, spp_effects.placed(pixels, tuple(shown), filtering=action["filtering"])[0])
-        place, step = place_of(action), max(size[0] // 512, 1)
-        for image in candidates:
-            for filtering in ("BilinearHq", "BilinearSharp"):
-                values, inside = shown_image(image, place, size, wrap, filtering, step)
-                if not (alike(values, np.broadcast_to(drawn[0], (*size, 1))[::step]) and alike(inside, np.broadcast_to(drawn[1], size)[::step])):
-                    continue
-                name = self.converter.mask_image((*key, image.shape), image)
-                sampling = {"filtering": filtering, "wrap": wrap, "scale": "Tiling"}
-                return name and self.fill({"Image": {"name": name}}, {"Uv": place}, sampling=sampling)
-        return None
+        found = spp_fills.live_image(self.converter, action, source, "scalar", (drawn[0], np.broadcast_to(drawn[1], self.size)))
+        if not found or found["alpha"]:  # which image fills of masks ignore
+            return None
+        fill = self.fill(found["source"], found["projection"], sampling=found["sampling"])
+        if not found["is_exact"]:
+            self.close = fill
+            return None
+        return fill
 
     def live_generator(self, name, procedural, values, mode, opacity, covers_all):
         """The generators that give the same with the mesh maps of the converted project."""
@@ -315,7 +278,7 @@ class MaskBuilder:
         if kind == "light":
             p = spp_effects.settings_of(procedural)
             has_position = p["light_attenuation"] > 0
-            maps = {id(sources.get(given)): stored(given) for given in ("world_space_normals", "position")[: 1 + has_position]}
+            maps = {id(sources.get(given)): self.mesh_map(given) for given in ("world_space_normals", "position")[: 1 + has_position]}
             if any(image is None for image in maps.values()):
                 return False
             read = lambda source: maps.get(id(source), np.zeros((1, 1, 3), np.float32))  # noqa: E731
@@ -335,17 +298,59 @@ class MaskBuilder:
                     return False
                 inputs = {"inputs": {"Position": {"Image": {"name": image}}}}
             return bool(self.add(name, {"Generator": {"kind": "Direction", **NEUTRAL, "invert": bool(p["invert"]), "light": light, **inputs}}, mode, opacity))
-        occlusion = stored("ambient_occlusion") if covers_all and "ambient_occlusion" in sources else None
-        if occlusion is None:
+        effects, shown = self.twin(procedural, covers_all)
+        if shown is None or not alike(shown, values, 4 / 255):
             return False
-        curve = tone_curve(u16(spp_generators.to_size(occlusion, self.size)), u16(np.broadcast_to(values, (*self.size, 1))))
-        if not curve:
-            return False
-        axes = [{"invert": False, "blend": "add", "weight": weight} for weight in (0.0, 1.0, 0.0)]
-        section = {"invert": False, "blur": 0.0, "balance": 0.5, "contrast": 0.0, "brightness": 0.0, "axes": axes}
-        self.add(name, {"Generator": {"kind": "AmbientOcclusion", **NEUTRAL, "section": section}})
-        self.add(f"{name} (levels)", curve)
+        self.add_twin(name, effects, mode, opacity)
         return True
+
+    def mesh_map(self, painter_id):
+        """One as TextureCraft reads it, or None."""
+        found = self.converter.stored_map(painter_id)
+        return None if found is None else spp_twins.sampled(found, self.size)
+
+    def twin(self, procedural, covers_all):
+        """The effects of TextureCraft that stand for a generator, see spp_twins."""
+        sources = {given["input"]["identifier"]: given["source"] for given in procedural["sourcesInputs"]}
+
+        def read(source):
+            def compute(part, _):
+                found = self.renderer.generator_source(self.tile_size, part)(source)
+                found = found, np.ones(found.shape[:2], np.float32)
+                return found if part is None or found[1].shape == (1, 1) else spp_offline.resized(found, self.tile_size)
+
+            return self.renderer.by_tile(self.material, compute)[0]
+
+        own = {id(source): key for key, source in sources.items() if key in MESH_MAPS}
+
+        def pixels(source):
+            found = self.mesh_map(own[id(source)]) if id(source) in own else read(source)
+            if found is None:
+                raise spp_effects.Unsupported("generator without its mesh map")
+            return found
+
+        def anchor(key):
+            source = sources.get(key)
+            if not source or source[""] != "DataSourceReference" or not self.converter.anchors.get(source["reference"]["source"]):
+                return None
+            channel = CHANNELS.get(spp_project.CHANNEL_NAMES.get(spp_effects.anchored_channel(source, MASK), "").lower(), ("Height",))[0]
+            return {"Anchor": {"anchor": self.converter.anchors[source["reference"]["source"]], "channel": channel}}
+
+        def image(key, found):
+            uid = self.material["uid"] if key in MESH_MAPS else id(procedural)
+            return self.converter.mask_image((key, uid, found.shape), found)
+
+        maps = spp_twins.Shown(procedural, self.size, pixels, lambda: self.renderer.mesh_mask(self.material, self.size))
+        try:
+            return spp_twins.Twins(maps, image, anchor).of(procedural, covers_all)
+        except spp_effects.Unsupported:  # settings of an unknown version, or no mesh map
+            return None, None
+
+    def add_twin(self, name, effects, mode, opacity, visible=True):
+        for position, (label, kind, blend, amount) in enumerate(effects):
+            label = name if len(effects) == 1 else label
+            blending = (mode, opacity) if len(effects) == 1 else (blend, amount)
+            self.add(label if visible else f"{label} (TextureCraft)", kind, *blending, visible)
 
     # Filters
 
@@ -355,9 +360,13 @@ class MaskBuilder:
             return bool(self.add(name, {"Filter": "Empty"}))
         if mode not in ("Normal", "Replace") or self.image[1].min() < 1:
             return False
+        if kind == "color selection":
+            return self.live_selection(name, action, before, target)
         p = spp_effects.settings_of(action["procedural"]) if action.get("procedural") else {}
-        found = None
-        if kind == "threshold":
+        found = spp_filters.exact(kind, p)
+        if found:
+            pass
+        elif kind == "threshold":
             found = {"Filter": {"Threshold": {"level": p["threshold"], "mode": THRESHOLDS[p["mode"]]}}}
         elif kind == "smoothstep":
             found = {"Filter": {"Smoothstep": {"min": p["min"], "max": p["max"]}}}
@@ -368,6 +377,29 @@ class MaskBuilder:
         if found:
             return bool(self.add(name, found, "Normal", opacity))
         return kind == spp_effects.FURBRUSH and opacity == 1 and self.live_fur(name, action, p)
+
+    def live_selection(self, name, action, before, target):
+        """A selection on the baked ID map, whose tolerance is one of each component for TextureCraft."""
+        baked = [extra["urlToBitmapRes"] for extra in self.material["additionalMaps"] if BAKED_USAGES.get(extra["usage"]) == "id"]
+        source, chosen = action["sourceBitmap"], [color["value"] for color in action["selectedColors"]]
+        stored = self.converter.stored_map("id") if chosen and source and source["urlToBitmapRes"] in baked else None
+        if stored is None:
+            return False
+        found = {"ColorSelection": {"colors": [list(color) for color in chosen], "tolerance": action["tolerance"]}}
+        colors = spp_effects.placed(stored, self.size, filtering=spp_effects.NEAREST)[0]
+        shown = np.zeros((*self.size, 1), np.float32)
+        for color in chosen:
+            shown[(np.abs(colors - np.float32(color)) <= found["ColorSelection"]["tolerance"]).all(-1)] = 1
+        for blend, result in (("Normal", shown), ("Lighten", np.maximum(before, shown)), ("Subtract", np.maximum(before - shown, 0))):
+            if alike(result, target):
+                return bool(self.add(name, found, blend))
+        return False
+
+    def close_filter(self, action):
+        """The filter of TextureCraft with the nearest settings, or None."""
+        if not action.get("procedural") or any(given["source"] for given in action["procedural"]["sourcesInputs"]):  # an image of its own
+            return None
+        return spp_filters.close(spp_effects.filter_name(action), spp_effects.settings_of(action["procedural"]))
 
     def live_curve(self, action):
         """What a filter makes of every gray, as a curve."""
@@ -381,7 +413,7 @@ class MaskBuilder:
         return (levels_curve(ramp, after, spp_project.levels_of(levels)) if levels else None) or tone_curve(ramp, after)
 
     def live_blur(self, p, before, target, opacity, position):
-        if self.size[0] != self.size[1]:
+        if self.size[0] != self.size[1] or self.grid[2:] != (1, 1):  # TextureCraft blurs across the UV tiles, Painter does not
             return None
         before = np.broadcast_to(before, (*self.size, 1))
         length = 2.64 * p["intensity"] * self.size[1] / 512  # of the four boxes of Painter's blur

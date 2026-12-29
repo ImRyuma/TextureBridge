@@ -12,11 +12,12 @@ import imagecodecs
 import numpy as np
 
 import spp_graph
+import spp_pixels
 import spp_project
-import spp_substance
+import spp_shapes
 from spp2tcraft import CHANNELS, furbrush_curve
-from spp_file import USER_CHANNELS, SppError, linear_to_srgb, srgb_to_linear
-from spp_stack import by_bands
+from spp_file import MISSING_MAP, USER_CHANNELS, SppError, linear_to_srgb, srgb_to_linear
+from spp_stack import THREADS, by_bands
 
 MASK = "mask"
 
@@ -66,6 +67,10 @@ def box_reduced(image, axis, length):
         if axis:
             return by_bands(lambda part: (part[:, ::2] + part[:, 1::2]) / 2, image)
         return by_bands(lambda pairs: (pairs[:, 0] + pairs[:, 1]) / 2, image.reshape(length, 2, *image.shape[1:]))
+    if size % length == 0:
+        if axis:
+            return by_bands(lambda part: part.reshape(len(part), length, -1, *part.shape[2:]).mean(2, dtype=np.float32).astype(image.dtype), image)
+        return by_bands(lambda blocks: blocks.mean(1, dtype=np.float32).astype(image.dtype), image.reshape(length, size // length, *image.shape[1:]))
     sums = np.cumsum(np.moveaxis(image, axis, 0), 0, dtype=np.float64)
     sums = np.concatenate([np.zeros_like(sums[:1]), sums])
     edges = np.arange(length + 1) * size / length
@@ -73,6 +78,12 @@ def box_reduced(image, axis, length):
     part = (edges - whole).reshape(-1, *[1] * (image.ndim - 1))
     at_edges = sums[whole] * (1 - part) + sums[whole + 1] * part
     return np.moveaxis((np.diff(at_edges, axis=0) * length / size).astype(image.dtype), 0, axis)
+
+
+def halved(image):
+    for axis in (0, 1):
+        image = box_reduced(image, axis, max(image.shape[axis] // 2, 1))
+    return image
 
 
 def bilinear(image, x, y, repeats=(True, True)):
@@ -151,7 +162,7 @@ def placed(image, size, scale=(1, 1), rotation=0.0, offset=(0, 0), wrap=REPEAT, 
                         total = total + bilinear(reduced, u + du, 1 - (v + dv), repeats) * np.float32(weight * share / probes)
         result[rows] = total
 
-    with ThreadPoolExecutor(4) as pool:
+    with ThreadPoolExecutor(THREADS) as pool:
         list(pool.map(draw, range(0, height, step)))
     return result, drawn
 
@@ -172,17 +183,24 @@ def color_space(bitmap):
     return chosen.get("main", 0), chosen.get("workflowLegacy", 0)
 
 
-def read_image(bitmap, spp):
-    """The pixels from 0 to 1 and the alpha of an image of the project."""
+# Name of a mesh map used as an image -> DataAdditionalMap.usage; the normal map has another convention
+ALIASES = {"AmbientOcclusion": 1, "Curvature": 2, "NormalWorldSpace": 3, "Position": 4, "Thickness": 5}
+
+
+def read_image(bitmap, spp, kind=None):
+    """The pixels from 0 to 1 and the alpha of an image of the project, for a channel of a `kind`."""
     if not bitmap or not bitmap["urlToBitmapRes"] or bitmap["alphaType"]:
         raise Unsupported("image without pixels" if bitmap and not bitmap["alphaType"] else "image alpha mode")
+    name = bitmap["urlToBitmapRes"].partition(MISSING_MAP)[2]
+    if name and name not in ALIASES:
+        raise Unsupported(f"mesh map {name} as an image")
     try:
         pixels, _ = spp.image(bitmap["urlToBitmapRes"])
     except SppError as error:
         raise Unsupported(str(error)) from error
-    if pixels.dtype.kind != "u":
-        raise Unsupported("HDR image")
-    largest = np.float32(np.iinfo(pixels.dtype).max)
+    if pixels.dtype.kind != "u" and (kind != "normal" or pixels.min() < 0 or pixels.max() > 1):
+        raise Unsupported("HDR image")  # shortcut: colors are linear in these, only normals are found in projects
+    largest = np.float32(np.iinfo(pixels.dtype).max if pixels.dtype.kind == "u" else 1)
     pixels = by_bands(lambda part: part.astype(np.float32) / largest, pixels)
     has_alpha = pixels.shape[2] in (2, 4)
     return pixels[..., : 1 if pixels.shape[2] < 3 else 3], pixels[..., -1:] if has_alpha else np.ones_like(pixels[..., :1])
@@ -214,20 +232,30 @@ def as_channel(pixels, kind, space, is_mask=False):
     return unit(gray * 2 - 1) if legacy == DATA_SIGNED else gray
 
 
-def project(values, alpha, kind, action, size):
-    """Channel values (colors linear) and their alpha, through the UV projection of a fill."""
-    if action["projection"] != 0:
-        raise Unsupported("projection other than UV")
-    transform = action["uvTransformation"]
-    if transform["scaleMode"]:
-        raise Unsupported("physical size")
+PER_TILE = 6  # the projection of a fill that follows each UV tile, without a transform
+
+
+def project(values, alpha, kind, action, size, geometry=None):
+    """Channel values (colors linear) and their alpha, through the projection of a fill; `geometry` is the spp_fills.Geometry others than UV need."""
+    transform, rotation = action["uvTransformation"], 0
+    image = np.concatenate([values, alpha], -1)
     if action["uvSamplingWrap"] not in (REPEAT, NO_REPEAT, REPEAT_U, REPEAT_V) or action["filtering"] not in (NEAREST, SHARP, HIGH_QUALITY):
         raise Unsupported("projection option")
-    rotation = transform["rotation"]
-    image, drawn = placed(
-        np.concatenate([values, alpha], -1), size, transform["scaleFactors"], rotation, transform["translation"], action["uvSamplingWrap"], action["filtering"]
-    )
+    if action["projection"] == PER_TILE:
+        image, drawn = placed(image, size, filtering=action["filtering"])
+    elif action["projection"] != 0:
+        if kind == "normal" and action["projection"] != 2:
+            raise Unsupported("normal map projected on the mesh")
+        if not geometry:
+            raise Unsupported("projection other than UV")
+        image, drawn = geometry().projected(image, action, kind == "normal")
+    else:
+        if transform["scaleMode"]:
+            raise Unsupported("physical size")
+        rotation = transform["rotation"]
+        image, drawn = placed(image, size, transform["scaleFactors"], rotation, transform["translation"], action["uvSamplingWrap"], action["filtering"])
     values, alpha = image[..., :-1], image[..., -1] * drawn
+    alpha[alpha > 1 - 1e-5] = 1  # the shares of the texels that are read do not make exactly 1
     if kind == "normal" and rotation:
         x, y = values[..., 0] * 2 - 1, values[..., 1] * 2 - 1
         if (x * x + y * y).max() > 1.05:
@@ -248,6 +276,13 @@ def uniform(source, kind, size):
     return np.broadcast_to(color, (*size, len(color))), np.ones(size, np.float32)
 
 
+def text_image(source, size, spp):
+    """Where a text source draws, from 0 to 1."""
+    if source["backgroundOpacity"] or source["resolutionOverride"]["mode"]:
+        raise Unsupported("text option")
+    return spp_shapes.source_text(spp_shapes.Font(spp.resource(source["urlToFontRes"]) or b""), source, size)
+
+
 def fill_source(source, bit, size, spp, geometry=None, material=None):
     """The image a source of a fill gives in a channel (or MASK); source["action"] is the fill, for its projection.
 
@@ -255,18 +290,30 @@ def fill_source(source, bit, size, spp, geometry=None, material=None):
     """
     kind, action, name = kind_of(bit, material), source["action"], source[""]
     if name == "DataSourceUniform":
-        if action["projection"] not in (0, 2) or action["uvSamplingWrap"] != REPEAT:
-            raise Unsupported("projection of a color")
-        return uniform(source, kind, size)
+        values, alpha = uniform(source, kind, size)
+        if action["projection"] in (0, PER_TILE) and action["uvSamplingWrap"] != REPEAT:
+            alpha = project(np.zeros((1, 1, 0), np.float32), np.ones((1, 1, 1), np.float32), "scalar", action, size)[1]
+        elif action["projection"] not in (0, PER_TILE, 2) or action.get("dddWrap") == 0:
+            alpha = geometry().projected(None, action)[1]
+        return np.broadcast_to(values[:1, :1], (*alpha.shape, values.shape[-1])), alpha
     if name == "DataSourceBitmap":
-        pixels, alpha = read_image(source["bitmap"], spp)
-        return project(as_channel(pixels, kind, color_space(source["bitmap"])), alpha, kind, action, size)
+        if source["bitmap"] and source["bitmap"]["urlToBitmapRes"].startswith(MISSING_MAP):
+            if bit != MASK:
+                raise Unsupported("mesh map that is not baked")  # only masks were compared with Painter
+            shown = read_image(source["bitmap"], spp)[0][..., :1]  # refuses the maps that may be baked
+            return shown, shown[..., 0]  # white, or nothing since Painter 12, where a generator reads it as black instead
+        pixels, alpha = read_image(source["bitmap"], spp, kind)
+        return project(as_channel(pixels, kind, color_space(source["bitmap"])), alpha, kind, action, size, geometry)
+    if name == "DataSourceText" and kind != "normal":
+        cover = text_image(source, size, spp)
+        color = uniform({"opacity": source["opacity"], "color": source["foregroundColor"]}, kind, (1, 1))[0]
+        return project(np.broadcast_to(to_linear(color) if kind == "color" else color, (*cover.shape, color.shape[-1])), cover[..., None], kind, action, size, geometry)
     if name == "DataSourceProcedural":
         if bit != MASK and spp_project.substance_name(source["procedural"]) in spp_graph.MATERIALS:
-            values = spp_graph.material(source["procedural"], bit, size, spp)
-            return project(values, np.ones_like(values[..., :1]), kind, action, size)
-        pixels = substance_image(source["procedural"], size, spp)
-        return project(as_channel(pixels, kind, (0, 0)), np.ones_like(pixels), kind, action, size)
+            return project(*spp_graph.material(source["procedural"], bit, size, spp), kind, action, size, geometry)
+        pixels = substance_image(source["procedural"], size, spp, False)
+        alpha = pixels[..., 3:] if pixels.shape[-1] == 4 else np.ones_like(pixels[..., :1])
+        return project(as_channel(pixels[..., :3], kind, (0, 0)), alpha, kind, action, size, geometry)
     raise Unsupported("anchor point" if name == "DataSourceReference" else name.removeprefix("DataSource").lower())
 
 
@@ -420,25 +467,16 @@ SHOWN_IMAGES = {
 }
 # Number of settings -> bytes of the graph around the image, at most
 LONGEST_GRAPH = {1: 430, 4: 700, 5: 870}
-# Noises that are computed: the graphs measured against Painter -> bytes of their code, which tells other versions apart
-NOISES = {
-    "gaussian_spots_2": 460,
-    "perlin_noise_zoom": 816,
-    "ratio_anisotropic_noise": 3164,
-    "ratio_cells_1": 4120,
-    "ratio_fur_1": 4360,
-    "ratio_gaussian_noise": 4152,
-    "ratio_gaussian_spots_2": 4816,
-    "ratio_perlin_noise": 9216,
-}
 
 
-def substance_image(procedural, size, spp):
-    """The image of the stock alphas and grunges that are only a picture with a few settings, and of a few noises."""
+def substance_image(procedural, size, spp, is_opaque=True):
+    """The image of a substance: the stock alphas and grunges that are only a picture with a few settings, or its graph, see spp_graph.image."""
     name = spp_project.substance_name(procedural)
     settings = {key.lower(): value for key, value in settings_of(procedural).items()}
     share = SHOWN_IMAGES.get(frozenset(settings))
-    data = spp.resource(procedural["urlToSbsRes"]) if share is not None or name in NOISES else None
+    if share is None:
+        return spp_graph.image(procedural, size, spp, is_opaque=is_opaque)
+    data = spp.resource(procedural["urlToSbsRes"])
     if data is None:
         raise Unsupported(f"substance {name}")
     try:
@@ -447,19 +485,14 @@ def substance_image(procedural, size, spp):
         about = next(content for path, content in files.items() if path.endswith(".xml"))
     except (ValueError, LookupError, StopIteration, struct.error, lzma.LZMAError) as error:
         raise Unsupported(f"substance {name}") from error
-    if name in NOISES:
-        if len(code) != NOISES[name]:
-            raise Unsupported(f"substance {name}")
-        given = tuple((key, tuple(np.atleast_1d(value).tolist())) for key, value in spp_project.tweaks(procedural).items())
-        return spp_substance.image_of(code, about.decode(), given, size)
     # The graph starts with its only image, behind the length of the .jpg
     if code[60:63] != b"\xff\xd8\xff" or code.count(b"\xff\xd8\xff") != 1:
-        raise Unsupported(f"substance {name}")
+        return spp_graph.image(procedural, size, spp, is_opaque=is_opaque)
     length = struct.unpack_from("<I", code, 56)[0]
     picture = imagecodecs.jpeg_decode(code[60 : 60 + length])
     # shortcut: a longer graph is told by its size alone, read its nodes when more substances are supported
     if picture.ndim != 2 or len(code) - length > LONGEST_GRAPH[len(settings)]:
-        raise Unsupported(f"substance {name}")
+        return spp_graph.image(procedural, size, spp, is_opaque=is_opaque)
     x = picture[..., None].astype(np.float32) / 255
     if b'dynamicsize="yes"' in about:
         x = box_reduced(box_reduced(x, 0, size[0]), 1, size[1]) if x.shape[0] >= size[0] and x.shape[1] >= size[1] else placed(x, size)[0]
@@ -480,9 +513,14 @@ def substance_image(procedural, size, spp):
 def shifted(x, rows, columns, wrap):
     """x[row + rows, column + columns], past the edges wrapped around or the edge itself."""
     for axis, step in ((0, rows), (1, columns)):
-        if step:
-            at = np.arange(x.shape[axis]) + step
-            x = np.take(x, at % x.shape[axis] if wrap else at.clip(0, x.shape[axis] - 1), axis)
+        size = x.shape[axis]
+        if step and wrap:
+            x = np.roll(x, -step, axis)
+        elif step:
+            step = min(max(step, 1 - size), size - 1)
+            lines = np.moveaxis(x, axis, 0)
+            edge = np.broadcast_to(lines[-1 if step > 0 else 0], (abs(step), *lines.shape[1:]))
+            x = np.moveaxis(np.concatenate([lines[step:], edge] if step > 0 else [edge, lines[:step]]), 0, axis)
     return x
 
 
@@ -497,7 +535,24 @@ def summed(x, count, rows, columns, wrap):
 
 
 def averaged(x, length, rows, columns, wrap):
-    """A blur by a box of `length` steps along one direction."""
+    """A blur by a box of `length` steps along one direction, computed in bands with the lines around them that it reads."""
+    if spp_pixels.library and x.size and (found := spp_pixels.averaged(x, length, rows, columns, wrap)) is not None:
+        return found
+    height, reach = len(x), (int(length / 2 - 0.5) + 1) * abs(rows)
+    step = max(-(-height // THREADS), reach, 64)
+    if height <= step:
+        return box_averaged(x, length, rows, columns, wrap)
+
+    def compute(start):
+        at = np.arange(start - reach, min(start + step, height) + reach)
+        lines = x[at % height if wrap else at.clip(0, height - 1)] if reach else x[start : start + step]
+        return box_averaged(lines, length, rows, columns, wrap)[reach : len(at) - reach]
+
+    with ThreadPoolExecutor(THREADS) as pool:
+        return np.concatenate(list(pool.map(compute, range(0, height, step))))
+
+
+def box_averaged(x, length, rows, columns, wrap):
     count = int(length / 2 - 0.5)
     part = length / 2 - 0.5 - count
     total = x + summed(x, count, rows, columns, wrap) + summed(x, count, -rows, -columns, wrap)
@@ -512,8 +567,27 @@ def averaged_diagonal(x, length, rows, wrap, side=(0, 1)):
     length = length / 2**0.5 + 1 - 0.5**0.5
     x = averaged(x, length, rows, 1, wrap)
     if length >= 3:
-        x = x / 2 + (shifted(x, *side, wrap) + shifted(x, -side[0], -side[1], wrap)) / 4
+        x = averaged(x, 2, *side, wrap)
     return x
+
+
+def averaged_across(x, length, angle, wrap):
+    """The same between two of those directions, where Substance reads between the texels.
+
+    shortcut: read with a cubic B-spline, up to 0.03 of a texel's weight off, find how Substance mixes them to be exact
+    """
+    is_flat = abs(np.cos(angle)) >= abs(np.sin(angle))
+    slope = np.tan(angle) if is_flat else 1 / np.tan(angle)
+    half = (length - 1) / np.hypot(1, slope) / 2  # texels on each side
+    total = np.zeros_like(x)
+    for step in range(-int(np.ceil(half)), int(np.ceil(half)) + 1):
+        weight, across = min(half + 1 - abs(step), 1), step * slope
+        for texel in range(int(np.floor(across)) - 1, int(np.floor(across)) + 3):
+            far = abs(across - texel)
+            spline = 2 / 3 - far**2 + far**3 / 2 if far < 1 else (2 - far) ** 3 / 6
+            if weight * spline > 0:
+                total += np.float32(weight * spline) * shifted(x, *((texel, step) if is_flat else (step, texel)), wrap)
+    return total / np.float32(2 * half + 1)
 
 
 def blurred(x, intensity, wrap):
@@ -541,19 +615,32 @@ def values_only(change):
     return lambda image, p: (change(image[0], p), image[1])
 
 
+def pixel_by_pixel(change):
+    return values_only(lambda x, p: by_bands(lambda part: change(part, p), x))
+
+
 def blur(x, p):
     return blurred(x, p["intensity"], p["blur_tilling"])
 
 
-def blur_directional(x, p):
+def is_plain_around(x, reach):
+    """Whether what is read past the edges of an image cannot differ: all is the same up to `reach` texels from them."""
+    inside = np.ones(x.shape[:2], bool)
+    inside[reach:-reach, reach:-reach] = False
+    return min(x.shape[:2]) > 2 * reach and np.ptp(x[inside], axis=0).max() < 1e-6
+
+
+def blur_directional(x, p, wrap=True):
     length, eighth = 4 * p["intensity"] * x.shape[1] / 512, p["mblurangle"] * 8 % 8
-    if abs(eighth - round(eighth)) > 1e-4:
-        raise Unsupported("blur angle")
     if length <= 1:
         return x
+    if abs(eighth - round(eighth)) > 1e-4:
+        if not wrap and not is_plain_around(x, int(length / 2) + 2):
+            raise Unsupported("blur angle")  # the edges differ from Painter's
+        return averaged_across(x, length, eighth * np.pi / 4, wrap)
     if round(eighth) % 2:
-        return averaged_diagonal(x, length, -1 if round(eighth) % 4 == 3 else 1, True, (1, 0) if round(eighth) == 3 else (0, 1))
-    return averaged(x, length, *((1, 0) if round(eighth) % 4 == 2 else (0, 1)), True)
+        return averaged_diagonal(x, length, -1 if round(eighth) % 4 == 3 else 1, wrap, (1, 0) if round(eighth) == 3 else (0, 1))
+    return averaged(x, length, *((1, 0) if round(eighth) % 4 == 2 else (0, 1)), wrap)
 
 
 def highpass(x, p):
@@ -669,8 +756,6 @@ def hsl_perceptive(x, p):
     x = np.repeat(x, 3, -1) if is_gray else x
     hue, saturation, luminosity = (2 * p[name] - 1 for name in ("hue", "saturation", "luminosity"))
     if p["mode"] == 0:
-        if luminosity < 0:
-            raise Unsupported("darkened HSL")
         h, s, l = to_hsl(x)
         x = from_hsl(h + hue, unit(s + saturation), unit(l + luminosity))
     else:
@@ -753,7 +838,7 @@ def nearness(is_near, reach, wrap, is_angular=False):
                 np.minimum(best, found, out=best)
         result[start : start + 32] = unit(1 - (longest if is_angular else np.sqrt(best)) / np.float32(reach))
 
-    with ThreadPoolExecutor(4) as pool:
+    with ThreadPoolExecutor(THREADS) as pool:
         list(pool.map(draw, range(0, height, 32)))
     return result
 
@@ -777,7 +862,7 @@ def blurred_by_map(x, intensity, amount, wrap):
                 total = total + bilinear(x, across + far * np.cos(turn), down + far * np.sin(turn), (wrap, wrap))
             result[rows, columns] = total / 6
 
-        with ThreadPoolExecutor(4) as pool:
+        with ThreadPoolExecutor(THREADS) as pool:
             list(pool.map(draw, range(0, height, 64)))
         x = result
     return x
@@ -830,20 +915,20 @@ def mask_outline(x, p):
 
 # name -> (function, colors in linear light, settings); another list of settings means another substance of the same name
 FILTERS = {
-    "invert": (values_only(lambda x, p: 1 - x if p["invert"] else x), False, "invert"),
-    "clamp": (values_only(lambda x, p: np.clip(x, p["min"], p["max"])), False, "min max"),
-    "contrast_luminosity": (values_only(contrast_luminosity), False, "Contrast Luminosity"),
-    "histogram_scan": (values_only(histogram_scan), False, "Position Contrast Invert_Position"),
-    "threshold": (values_only(threshold), False, "threshold mode"),
+    "invert": (pixel_by_pixel(lambda x, p: 1 - x if p["invert"] else x), False, "invert"),
+    "clamp": (pixel_by_pixel(lambda x, p: np.clip(x, p["min"], p["max"])), False, "min max"),
+    "contrast_luminosity": (pixel_by_pixel(contrast_luminosity), False, "Contrast Luminosity"),
+    "histogram_scan": (pixel_by_pixel(histogram_scan), False, "Position Contrast Invert_Position"),
+    "threshold": (pixel_by_pixel(threshold), False, "threshold mode"),
     "smoothstep": (smooth, False, "min max"),
-    "posterize": (values_only(posterize), True, "colors_amount apply_to_alpha"),
-    "gradient": (values_only(gradient), False, "display_debug grayscale_type Intensity Position Contrast invert color_quantity blend_linear_srgb "
+    "posterize": (pixel_by_pixel(posterize), True, "colors_amount apply_to_alpha"),
+    "gradient": (pixel_by_pixel(gradient), False, "display_debug grayscale_type Intensity Position Contrast invert color_quantity blend_linear_srgb "
         + " ".join(f"color{i} color{i}_position" for i in range(1, 11))),
-    "grayscale_conversion": (values_only(grayscale_conversion), False, "channel_input invert balance contrast grayscale_type Red Green Blue Alpha"),
-    "hsl_perceptive": (values_only(hsl_perceptive), False, "mode hue saturation luminosity"),
+    "grayscale_conversion": (pixel_by_pixel(grayscale_conversion), False, "channel_input invert balance contrast grayscale_type Red Green Blue Alpha"),
+    "hsl_perceptive": (pixel_by_pixel(hsl_perceptive), False, "mode hue saturation luminosity"),
     "mirror": (mirror, False, "draw_debug mirror_type axis_x axis_y invert_x invert_y corner_type"),
     "transform": (transform, False, "repeat_mode flip_mode scale offset tile_safe_rotation rotation"),
-    "sharpen": (values_only(sharpen), False, "intensity"),
+    "sharpen": (lambda image, p: (sharpen(image[0], p), sharpen(image[1][..., None], p)[..., 0]), False, "intensity"),
     "blur": (premultiplied(blur), True, "intensity blur_tilling"),
     "blur_directional": (premultiplied(blur_directional), False, "intensity mblurangle"),
     "highpass": (values_only(highpass), True, "color_space_mode Radius apply_to_alpha"),
@@ -851,7 +936,7 @@ FILTERS = {
     "mask_outline": (each_component(mask_outline), False, "mask_position switch input_threshold width blur curve"),
 }
 # They leave the channels that are not colors alone, but do change masks and user channels
-COLOR_FILTERS = {"gradient", "grayscale_conversion", "hsl_perceptive", "sharpen"}
+COLOR_FILTERS = {"gradient", "grayscale_conversion", "hsl_perceptive"}
 UNMATCHED = {("signed", "highpass"), ("signed", "posterize")}
 FURBRUSH = "Furbrush_Filter"
 FURBRUSH_SETTINGS = {"invert", "cutoff_high", "cutoff_low", "Fur_Strengh", "Pattern_Hardness", "Pattern_Peak"}
@@ -908,10 +993,27 @@ def furbrush(mask, p, pattern):
     return unit((mask - low) / (high - low)).astype(np.float32)
 
 
+TRANSPARENT, BLACK, WHITE, GRAY = range(4)
+
+
+def color_selection(action, mask, spp):
+    """A mask with white, or another gray, where a map has one of the chosen colors."""
+    shown = np.float32(0)
+    if action["selectedColors"]:
+        colors = placed(read_image(action["sourceBitmap"], spp)[0], mask.shape[:2], filtering=NEAREST)[0]
+        tolerance, softness = action["tolerance"], action["tolerance"] * (1 - action["hardness"])
+        for chosen in action["selectedColors"]:  # their values are those of the map, whatever its color space
+            apart = np.linalg.norm(colors - np.float32(chosen["value"]), axis=-1, keepdims=True)
+            shown = np.maximum(shown, unit((tolerance - apart) / softness) if softness > 1e-6 else (apart < tolerance).astype(np.float32))
+    background = {TRANSPARENT: mask, BLACK: 0, WHITE: 1, GRAY: 0.5}[action.get("backgroundColor", TRANSPARENT)]
+    return np.broadcast_to(background + (np.float32(action["outputColor"]).mean() - background) * shown, mask.shape).astype(np.float32)
+
+
 def filter_name(action):
     if action.get("procedural"):
         return spp_project.substance_name(action["procedural"])
-    return {"DataActionFilterLevels": "levels", "DataActionFilterCompareOp": "compare"}.get(action[""], action[""].removeprefix("DataAction").lower())
+    names = {"DataActionFilterLevels": "levels", "DataActionFilterCompareOp": "compare", "DataActionFilterColorSelection": "color selection"}
+    return names.get(action[""], action[""].removeprefix("DataAction").lower())
 
 
 def fur_pattern(procedural, read):
@@ -923,6 +1025,31 @@ def fur_pattern(procedural, read):
     if source[""] == "DataSourceReference":
         return referenced(source, read("anchor", source), MASK)[0]
     raise Unsupported("fur pattern")
+
+
+# Filters of masks whose own graph gives what Painter shows
+FROM_GRAPH = {"warp", "blur_slope", "mask_outline"}
+
+
+def from_graph(action, mask, spp, read):
+    """A mask or the values of a gray channel after a filter, by the graph of its .sbsar."""
+    procedural, images = action["procedural"], {"input": mask}
+    for given in procedural["sourcesInputs"]:
+        source, name = given["source"], given["input"]["identifier"]
+        if not source:
+            continue
+        if source[""] == "DataSourceUniform":
+            images[name] = np.float32(source["color"]).mean().reshape(1, 1, 1)
+        elif source[""] == "DataSourceReference":
+            images[name] = referenced(source, read("anchor", source), MASK)[0]
+        elif source[""] == "DataSourceBitmap":
+            images[name] = as_channel(read_image(source["bitmap"], spp)[0], "scalar", color_space(source["bitmap"]), True)
+        else:
+            images[name] = substance_image(source["procedural"], mask.shape[:2], spp)
+    try:
+        return unit(spp_graph.Run(spp_graph.graph_of(procedural, spp), settings_of(procedural), images, mask.shape[:2]).output("output"))[..., :1]
+    except (LookupError, ValueError, TypeError, struct.error) as error:
+        raise Unsupported(f"filter {filter_name(action)}") from error
 
 
 def as_stored(values, kind):
@@ -1001,12 +1128,14 @@ def apply_filter(action, content, bit, spp, material, read=nothing_to_read):
     """
     kind, name = kind_of(bit, material), filter_name(action)
     values, alpha = content
+    if bit != MASK and not action["channelTypes"] & bit:
+        return content
     if name == "levels":
-        if bit != MASK and not action["channelTypes"] & bit:
-            return content
         return as_stored(levels(to_linear(values) if kind == "color" else values, action["levels"]), kind), alpha
     if name == "compare":
         return compared(action, values, read, material), alpha
+    if action[""] == "DataActionFilterColorSelection" and bit == MASK:
+        return color_selection(action, values, spp), alpha
     if "procedural" not in action:
         raise Unsupported(name)
     if not action["procedural"]:  # no filter chosen yet
@@ -1014,24 +1143,35 @@ def apply_filter(action, content, bit, spp, material, read=nothing_to_read):
     if name in spp_graph.FILTERS:
         return spp_graph.filtered(action, content, bit, spp, read)
     p = settings_of(action["procedural"])
+    is_simple_outline = name == "mask_outline" and "input_threshold" in p and not p["blur"] and p["curve"] >= 0
+    if name in FROM_GRAPH and bit == MASK and not is_simple_outline:
+        return blended(action, content, (from_graph(action, values, spp, read), alpha), bit, material)
+    # shortcut: the noise of the newer warp, the one with a `warp_mode`, differs from Painter's. An older transform had other settings
+    if (name == "warp" and ("warp_mode" not in p or p.get("source_type") == 2) or name == "transform" and "switch" in p) and kind != "normal" and np.min(alpha) == 1:
+        values = np.broadcast_to(values, (*alpha.shape, values.shape[-1]))
+        shown = values * 0.5 + 0.5 if kind == "signed" else values
+        after = np.concatenate([from_graph(action, shown[..., i : i + 1], spp, read) for i in range(shown.shape[-1])], -1)
+        return blended(action, content, (after * 2 - 1 if kind == "signed" else after, alpha), bit, material)
     if name == FURBRUSH and p.keys() == FURBRUSH_SETTINGS and bit == MASK:
         after = furbrush(values, p, fur_pattern(action["procedural"], read)), alpha
         return blended(action, content, after, bit, material)
     change, is_linear, expected = FILTERS.get(name, (None, False, ""))
-    if change is None or p.keys() != set(expected.split()) or (kind, name) in UNMATCHED or kind == "normal" and name not in ("invert", "blur"):
+    if name in COLOR_FILTERS and p.keys() == set(expected.split()) and bit != MASK and kind != "color" and bit not in USER_CHANNELS:
+        return content
+    if change is None or p.keys() != set(expected.split()) or (kind, name) in UNMATCHED or kind == "normal" and name not in ("invert", "blur", "contrast_luminosity", "sharpen"):
         raise Unsupported(f"filter {name}")
     if name == "mask_outline" and bit != MASK:  # Painter also empties the alpha
         raise Unsupported(f"filter {name}")
-    if name == "sharpen" and alpha.min() < 1:
-        raise Unsupported("sharpened transparency")
-    if name in COLOR_FILTERS and bit != MASK and kind != "color" and bit not in USER_CHANNELS:
-        return content
     is_encoded = kind == "signed" and not is_linear
     if kind == "color" and is_linear:
         values = to_linear(values)
     elif is_encoded:
         values = values * 0.5 + 0.5
+    if kind == "normal":  # filters see the format of DirectX
+        values = values * np.float32([1, -1, 1]) + np.float32([0, 1, 0])
     values, alpha = change((values, alpha), p)
+    if kind == "normal":
+        values = unit(values) * np.float32([1, -1, 1]) + np.float32([0, 1, 0])
     if is_encoded:
         values = unit(values) * 2 - 1
     after = as_stored(values, kind if is_linear or kind == "signed" else "scalar"), unit(alpha).astype(np.float32)

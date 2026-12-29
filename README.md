@@ -2,13 +2,15 @@
 
 Converts Substance 3D files to [TextureCraft](https://github.com/storytold/texturecraft). A desktop app shows what each part becomes and lets you choose what to convert. **Painter projects convert without Substance 3D Painter.**
 
-> **Beta.** This is version 0.1.2. It works on the projects it was tested with, but yours may contain something new. Your files are only read, so nothing can happen to them. Please [report](https://github.com/ImRyuma/TextureBridge/issues) what looks wrong.
+> **Beta.** This is version 0.2.0. It works on the projects it was tested with, but yours may contain something new. Your files are only read, so nothing can happen to them. Please [report](https://github.com/ImRyuma/TextureBridge/issues) what looks wrong.
 
 | From | To | Needs Painter |
 |---|---|---|
 | `.spp` Painter project | `.tcraft` project: mesh, baked maps, layers, folders, masks, blend modes, anchors | No |
 | `.sbsar` material or texture | `.tcmat` smart material, one image per channel at the settings you choose | Yes |
 | `.sbsar` mask filter | `.tcmask` smart mask with editable effects, when an exact equivalent exists | Yes |
+| `.spsm` smart material | `.tcmat` smart material with its layers, masks and filters, and a `.tcraft` beside it when it has anchor points | No |
+| `.sppr` brush | `.tcmat` smart material that holds the brush, and `.tcbrush` files | No |
 
 ![The project screen](docs/project.png)
 
@@ -44,7 +46,7 @@ The app speaks English, French, Spanish, German, Italian, Brazilian Portuguese, 
 
 A Painter project holds the recipe of every layer, and the finished textures as Painter last computed them. TextureBridge computes the layers again from their recipes, then compares the result with the finished textures.
 
-- **Without Painter** (default): the result looks like the finished textures, and Painter never starts. TextureBridge computes fills, images, folders, masks, brush strokes, blend modes, about twenty filters, baked lighting, some whole materials, the most common noises and the generators made of mesh maps (light, curvature, ambient occlusion, position, mask editor, UV border distance) by itself. It cannot compute smudged colors, brushes made of a Substance and other procedural Substances (clouds, grunges, generators with a noise such as dirt, smart material patterns). What such layers show goes into one layer called "Painter result", and the app lists them after the conversion. The layers themselves stay in their place, hidden, with the masks and channels that could be computed.
+- **Without Painter** (default): the result looks like the finished textures, and Painter never starts. TextureBridge computes fills, images, folders, masks, blend modes, filters, baked lighting, generators, brush and smudge strokes, brushes made of a Substance and most procedural Substances (noises, grunges, materials, fur) by itself. On 177 real projects, 98.8% of the 10,005 visible layers could be computed. The others mostly use a few Substances that do not match Painter exactly, particle or ribbon brushes, or a texture set that is not on the mesh. What such layers show goes into one layer called "Painter result", and the app lists them after the conversion. The layers themselves stay in their place, hidden, with the masks and channels that could be computed.
 - **With Painter** 12, if it is installed: Painter renders every layer. This keeps the most layers separate, but takes longer. Close Painter first; its window opens during the conversion, leave it alone. It works on a temporary copy of your file.
 
 `.sbsar` files hold a program that only Adobe's engine can run, so they always need Painter.
@@ -71,13 +73,19 @@ Without Painter, every action of a mask becomes an effect of its own in TextureC
 
 A filter kept as pixels covers what is below it: hide it to see changes made there. A blend mode that goes over white or under black gets a "Clamp" effect after it, because TextureCraft only limits the mask at the end. With Painter, a mask is one Paint effect, with only the filters on top of it live.
 
+### Brushes
+
+The hidden layer "Painter brushes" of a converted project, smart material or brush holds each brush as a Path effect, with its image, settings and colors: edit the path, then take the Paint tool. A brush that changes at random becomes four. TextureCraft has one value per channel in a brush, so a brush made of a material keeps its mean colors and the shape of its relief. Particle and ribbon brushes are not converted.
+
+TextureCraft loses the anchor points of a smart material when it loads it. They work in the `.tcraft`: open it and reimport your mesh.
+
 ### Limits
 
 - An image fill in a mask holds no more texels than the texture set shows, and becomes pixels once the masks of a project hold 2 GB of images in TextureCraft's memory.
-- UDIM projects: each texture set becomes one merged layer.
+- UDIM projects: the UV tiles lie side by side in one image. A texture set with more than 64 million pixels in all (four tiles of 4096 px) becomes one merged layer, as every UDIM texture set does with Painter.
 - Material layering: only the first layer stack of a texture set is converted.
 - When a channel of a folder cannot look the same in TextureCraft, that channel is flattened into a layer above the folder. The other channels stay editable in the folder.
-- Smudge strokes are computed one after another: a mask with hundreds of them takes minutes.
+- Fur brushes, hundreds of smudge strokes and many UV tiles take minutes. Every core is used, the graphics card too on Windows, and up to 8 GB of memory for the heaviest projects.
 - A layer whose blend mode TextureCraft computes differently keeps its mask and opacity, but its color is fixed to what is below it now. Heights beyond the -1 to 1 range are clamped, which shows with Color burn, Divide and Vivid light.
 - TextureCraft softens the finest height details in its normals. A layer "Painter height detail" on the Normal channel, on top of the stack, makes up for it. It does not follow later changes of the height: hide it if you repaint the height.
 - Brush strokes become pixels in a paint layer. Computed strokes can be slightly off at the ends of strokes and on sharp edges; the "Painter result" layer corrects visible differences.
@@ -90,7 +98,7 @@ A filter kept as pixels covers what is below it: hide it to see changes made the
 
 ```
 pip install -r requirements.txt
-python convert.py project.spp -o output_folder
+python convert.py project.spp brush.sppr material.spsm -o output_folder
 ```
 
 Add `--with-painter` to let Painter compute the layers. On Windows, `convert.bat` converts the files dropped on it. `python app.py` starts the app from source.
@@ -98,8 +106,11 @@ Add `--with-painter` to let Painter compute the layers. On Windows, `convert.bat
 ## Development
 
 - `spp_file.py` reads an `.spp`: document, images, mesh, finished textures. `spp_project.py` lists its layers.
-- `spp_offline.py` computes the layers and converts without Painter, with `spp_stack.py` (blending), `spp_brush.py` (strokes), `spp_effects.py` (fills and filters), `spp_generators.py` (mask generators), `spp_substance.py` (stock noises) and `spp_graph.py` (the graph inside a .sbsar). `spp_masks.py` turns masks into TextureCraft effects.
+- `spp_offline.py` computes the layers and converts without Painter, with `spp_stack.py` (blending), `spp_brush.py` (strokes), `spp_effects.py` (fills and filters), `spp_generators.py` (mask generators), `spp_graph.py` (the graph inside a .sbsar), `spp_fxmap.py` (its patterns) and `spp_shapes.py` (its texts and drawings, with `spp_cff.py` for .otf fonts). `spp_recover.py` finds strokes that cannot be computed in the finished textures.
+- `spp_masks.py`, `spp_contents.py`, `spp_folders.py`, `spp_fills.py`, `spp_filters.py` and `spp_twins.py` turn masks, layer contents, folders, projections, filters and generators into TextureCraft layers and effects.
+- `strokes.c`, `patterns.c` and `pixels.c` do the longest computations, through `spp_strokes.py`, `spp_fxmap.py` and `spp_pixels.py`. `python build_strokes.py` builds them; without them numpy does the same, slower. On Windows, `gpu.c` and `strokes.hlsl` draw large strokes on the graphics card through `spp_gpu.py`, with Direct3D 11; set `TEXTUREBRIDGE_NO_GPU=1` to leave it alone. `spp_apart.py` draws the variants of a brush in several processes.
 - `spp2tcraft.py` writes the `.tcraft` file, and converts with Painter over its remote scripting port.
+- `spp_presets.py`: brushes and smart materials of Painter.
 - `sbsar2tc.py`: Substance archives, rendered by Painter on a plain square.
 - `app.py`, `ui.html`, `lang/`: the app, a [pywebview](https://pywebview.flowrl.com) window.
 - `python test_spp2tcraft.py` and the other `test_*.py` files run the checks. They do not need Painter.

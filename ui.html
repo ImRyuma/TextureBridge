@@ -85,6 +85,7 @@ dialog::backdrop { background:rgb(0 0 0 / .6); } dialog button { margin-top:8px;
   <div class="cards">
     <div class="card"><h3 data-t="sppTitle"></h3><span data-t="sppText"></span></div>
     <div class="card"><h3 data-t="sbsarTitle"></h3><span data-t="sbsarText"></span></div>
+    <div class="card"><h3 data-t="presetTitle"></h3><span data-t="presetText"></span></div>
   </div>
   <p class="dim" data-t="safe"></p>
 </div></main>
@@ -140,10 +141,10 @@ const el = (tag, props = {}, ...children) => { const e = Object.assign(document.
 const FATES = ['editable', 'test', 'pixels', 'skipped']
 // What each kind of layer becomes, its text is under the name of the kind and the name + "T"
 const KINDS = { folder: 'editable', light: 'editable', color: 'editable', image: 'editable', paint: 'pixels', texture: 'pixels', merged: 'pixels' }
-const ERRORS = ['CANCELLED', 'UNKNOWN_FILE', 'NEEDS_THE_MESH', 'NOT_A_CURVE']
+const ERRORS = ['CANCELLED', 'UNKNOWN_FILE', 'NEEDS_THE_MESH', 'NOT_A_CURVE', 'NOT_A_BRUSH', 'NOT_A_MATERIAL']
 let languages, words
 const t = (key, values = {}) => words[key].replace(/\{(\w+)\}/g, (_, name) => values[name])
-const explain = message => ERRORS.includes(message) ? t(message)
+const explain = message => ERRORS.includes(message.split(':')[0]) ? t(message.split(':')[0])
   : /already running/.test(message) ? t('painterOpen') : /a project is open/.test(message) ? t('projectOpen')
   : /was not found/.test(message) ? t('painterMissing') : t('failed', { message })
 function translate(code) {
@@ -318,10 +319,22 @@ function warningText(w) {
   if (m = w.match(/^folder "(.*)": (.*) merged/)) return t('wPart', { name: m[1], list: m[2] })
   if (m = w.match(/^folder "(.*)": merged/)) return t('wMerged', { name: m[1] })
   if (m = w.match(/^"(.*)": could not be computed without Painter and is shown by "Painter result": (.*)$/)) return t('wResult', { list: `${m[1]} › ${m[2]}` })
+  if (m = w.match(/^(\d+) generators kept as pixels/)) return t('wTwins', { n: m[1] })
   if (m = w.match(/^masks without the actions that could not be computed: (.*)$/)) return t('wMask', { list: m[1] })
   if (m = w.match(/^"(.*)": Painter saved (.*) half recomputed/)) return t('wHalf', { name: m[1], list: m[2] })
+  if (m = w.match(/^"(.*)": TextureCraft has no material layering, the stacks (.*) are in hidden folders/)) return t('wLayering', { name: m[1], list: m[2] })
+  if (m = w.match(/^"(.*)": its UV tiles are too large/)) return t('wTiles', { name: m[1] })
+  if (m = w.match(/^"(.*)": the file has no finished textures/)) return t('wUnsaved', { name: m[1] })
+  if (m = w.match(/^the brushes lack: (.*)$/)) return t('wBrush', { list: m[1] })
+  if (m = w.match(/^"(.*)": the brushes of its strokes are in the hidden layer ".*": (\d+.*)$/)) return t('wBrushes', { name: m[1], n: m[2] })
+  if (m = w.match(/^(?:".*": could not be computed without Painter and|masks) stays? (?:empty and hidden, in its place|without): (.*)$/)) return t('wPlace', { list: m[1] })
+  if (m = w.match(/^(\d+) brush strokes left out/)) return t('wStrokes', { n: m[1] })
+  if (m = w.match(/^(\d+) mask generators became/)) return t('wNearest', { n: m[1] })
+  if (m = w.match(/^anchor points only work in (.*): open it/)) return t('wAnchors', { file: m[1] })
+  if (w.startsWith('the project uses color management')) return t('wColors')
   if (m = w.match(/^channel "(.*)" became (.*)$/)) return t('wChannel', { name: m[1], new: m[2] })
   if (m = w.match(/^channel "(.*)": a blend mode/)) return t('wBlend', { name: m[1] })
+  if (m = w.match(/^texture set "(.*)" could not be converted: (.*)$/s)) return t('wFailed', { name: m[1], why: m[2] })
   if (m = w.match(/^texture set "(.*)" was left out/)) return t('wSet', { name: m[1] })
   if (m = w.match(/^"(.*)": only the first/)) return t('wStacks', { name: m[1] })
   if (m = w.match(/^the project takes (\d+) GiB/)) return t('wSize', { n: m[1] })
@@ -335,12 +348,14 @@ function graphFate(g) { return { tcmat: ['editable', t('badgeMat')], tcmask: ['e
 function drawGraph() {
   const g = data.graphs[graph], [color, label] = graphFate(g)
   $('graphs').replaceChildren(...data.graphs.map((one, i) => el('button', { className: `graph ${i === graph ? 'picked' : ''}`, onclick: () => pickGraph(i) }, one.name, el('br'), el('span', { className: graphFate(one)[0], textContent: graphFate(one)[1] }))))
-  $('sizeBox').hidden = g.target !== 'tcmat'; $('convertGraph').disabled = !g.target
-  const text = { tcmat: 'mat', tcmask: 'mask', maybe: 'maybe' }[g.target] || 'no'
+  $('sizeBox').hidden = g.target !== 'tcmat' || g.kind === 'brush'; $('convertGraph').disabled = !g.target
+  const isPreset = ['brush', 'layers'].includes(g.kind)
+  const text = isPreset ? g.kind : { tcmat: 'mat', tcmask: 'mask', maybe: 'maybe' }[g.target] || 'no'
   $('graphDetail').replaceChildren(el('div', {}, el('h2', { textContent: g.name }), el('p', {}, el('span', { className: `chip ${color}`, textContent: label })),
-    change(t({ filter: 'kindFilter', mesh: 'kindMesh', material: 'kindMaterial' }[g.kind]), t(text + 'T')), el('p', { textContent: t(text + 'N') }),
+    change(t({ filter: 'kindFilter', mesh: 'kindMesh', material: 'kindMaterial', brush: 'kindBrush', layers: 'kindLayers' }[g.kind]), t(text + 'T')), el('p', { textContent: t(text + 'N') }),
     g.inputs.length && g.target === 'tcmat' ? el('p', { className: 'pixels', textContent: t('emptyInputs', { list: g.inputs.join(', ') }) }) : null,
     g.twin ? el('p', { className: 'dim', textContent: t('graphTwin', { twin: g.twin }) }) : null))
+  if (isPreset) return $('parameters').replaceChildren()
   const rows = g.parameters.map(parameterRow)
   let choice = null
   if (g.presets.length) {
@@ -393,10 +408,11 @@ $('convertGraph').onclick = async () => {
   const g = data.graphs[graph]
   busy(t('converting'))
   const answer = await api.convert_graph(graph, values, preset, $('size').value, folder)
-  if (answer.error) return fail(answer.error, ERRORS.includes(answer.error) ? 'substance' : 'home')
+  if (answer.error) return fail(answer.error, ERRORS.includes(answer.error.split(':')[0]) ? 'substance' : 'home')
   const isMask = answer.output.endsWith('.tcmask')
   finish(t(isMask ? 'doneMask' : 'doneMat'), answer.output, [el('p', { textContent: folder === data.folder
-    ? t('inLibrary', { shelf: isMask ? 'My smart masks' : 'My smart materials' }) : t('copyTo', { folder: data.folder }) })], 'substance')
+    ? t('inLibrary', { shelf: isMask ? 'My smart masks' : 'My smart materials' }) : t('copyTo', { folder: data.folder }) }),
+    ...(answer.warnings || []).map(w => el('p', { className: 'dim', textContent: warningText(w) }))], 'substance')
 }
 
 // --- Shared

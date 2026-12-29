@@ -10,6 +10,7 @@ import imagecodecs
 import numpy as np
 
 import spp_file
+import spp_project
 from spp_file import NORMAL, SppError, SppFile, tile_key
 
 UID = 1234567890123456789
@@ -237,6 +238,7 @@ def test_document_of_12_2():
         ("roughness", 0x12, ("DataChannel", [("type", 9, 7), ("colorProfileOverride", 9, 0)])),
         ("user1", 0x12, ("DataChannel", [("type", 9, 65), ("colorProfileOverride", 9, 2)])),
         ("anchor", 0x12, ("DataReferenceBinding", [("output", 9, -1), ("source", 9, 64)])),
+        ("compare", 0x12, ("DataActionFilterCompareOp", [("channelTypes", 0x16, (0, 0)), ("layerChannel", 9, 1)])),
         ("paint", 0x12, ("DataActionPaint", [("sourceTransparent", 0x12, ("DataSourceUniform", [("opacity", 1, 1)]))])),
     ]
     folder = f"texture-cache/{UID}/{tile_key(0, 0)}"
@@ -249,6 +251,7 @@ def test_document_of_12_2():
         assert found["roughness"]["type"] == 1 << 7 and found["roughness"]["userIsColorManaged"]
         assert found["user1"]["type"] == 1 << 15 and not found["user1"]["userIsColorManaged"]
         assert found["anchor"]["source"] == 1 << 14 and found["paint"]["sourceTransparent"][0]["opacity"] == 1
+        assert found["compare"]["layerChannel"] == 1 << 1
         assert set(spp.cached(spp.materials[0])) == {1 << 7, 1 << 15}
         assert spp.is_current(spp.materials[0], 1 << 15) and not spp.is_current(spp.materials[0], 1)
 
@@ -295,6 +298,9 @@ def test_images():
     fails("unknown image format ODD", lambda: spp.image("hh"))
     fails("not in the project", lambda: spp.image("/x?version=zz"))
     assert spp.resource("?version=gg.sbsar") == b"7z" and spp.resource("resourcealias:Normal") is None
+    assert (spp.image("resourcealias:Curvature")[0] == 255).all()  # not baked
+    spp.missing_map = 0
+    assert not spp.image("resourcealias:Curvature")[0].any()
 
 
 def test_cached():
@@ -322,15 +328,48 @@ def test_cached():
     # The list of older versions
     tile = int(tile_key(0, 0))
     for header, listed in (({"version": 3}, struct.pack(">QII", 0, tile, 1)), ({"version": 3, "version.minor": 1}, struct.pack(">4Q", 0, 1, 0, 1 << 22))):
-        old = project(**{"texture-cache/header": qt_map(**header), f"{folder}/list": listed})
+        named = "Mask".encode("utf-16-be")
+        named = struct.pack(">I", len(named)) + named + listed[4:]  # the same channel of a second stack
+        assert not project(**{"texture-cache/header": qt_map(**header), f"{folder}/list": named}).is_current(spp.materials[0], 1)
+        old = project(**{"texture-cache/header": qt_map(**header), f"{folder}/list": named + listed})
         assert old.is_current(material, 1) and not old.is_current(material, 2)
     assert list(spp.cached(material, bits={2})) == [2]
     assert spp.cached(material, (1, 0)) == {} and not spp.is_current(material, 1, (1, 0))
     deep = project(**{f"{folder}/1": cached(np.array([[[0.5, 0, 1, 1]]], "<f2"), 0x881A)}).cached(material)[1][0]
     assert np.allclose(deep, [[[188 / 255, 0, 1]]], atol=0.002)
     assert project(**{f"{folder}/{NORMAL}": cached(np.ones((1, 1, 4), "<f2"), 0x881A)}).cached(material)[NORMAL][0].max() == 1
-    layered = project(**{"paint/document.bin": document(stacks=2)})
-    fails("material layering", lambda: layered.cached(layered.materials[0]))
+
+
+def test_color_management():
+    def config(path):
+        return project(**{"paint/document.bin": document(extra=[("colorManagementWorkflow", 9, 1), ("colorManagementOCIO", 0x12, ("DataColorManagementOCIO", [("colorConfigFilepath", 0x10, path)]))])})
+
+    assert not project().has_other_colors and not config("ocio/substance").has_other_colors and config("ocio/aces").has_other_colors
+
+
+def test_other_stacks_become_hidden_folders():
+    def stack(uid, bit, painted):
+        layer = {"": "DataLayerColor", "uid": uid + 1, "actions": {"items": [{"": "DataActionGroup", "subStack": {"items": painted}}]}}
+        return {"uid": uid, "label": f"stack {uid}", "channels": [{"type": 1}, {"type": bit}], "stack": {"items": [layer]}}
+
+    material = {"stacks": [stack(10, 2, []), stack(20, 1 << 26, []), stack(30, 1 << 7, ["stroke"])]}
+    spp_file.joined_stacks(material)
+    (joined,) = material["stacks"]
+    own, folder = joined["stack"]["items"]  # the second stack is as Painter creates it
+    assert own["uid"] == 11 and folder["label"] == "stack 30" and not folder["enabled"] and folder["subStack"]["items"][0]["uid"] == 31
+    assert [channel["type"] for channel in joined["channels"]] == [1, 2, 1 << 7] and material["joinedStacks"] == ["stack 30"]
+
+
+def test_a_lone_uv_tile_is_no_uv_tile():
+    def material(*tiles):
+        described = [{"indices": tile, "resolutionLog2": (11, 11), "resolutionOverridden": 255} for tile in tiles]
+        return {"useUVTiles": 255, "resolutionLog2": (10, 10), "uvTiles": described}
+
+    lone, several = material((0, 0)), material((0, 0), (2, 1))
+    for one in (lone, several):
+        spp_file.without_lone_tile(one)
+    assert not lone["useUVTiles"] and lone["resolutionLog2"] == (11, 11)
+    assert spp_project.grid_of(several) == (0, 1, 3, 2) and spp_project.tile_size(several) == (2048, 2048)
 
 
 def test_baked_maps():
@@ -351,6 +390,7 @@ def test_versions():
 
     both = settings("Creation", 9, 1, 2) + settings("LastSave", 12, 2, 0)
     assert project(**{"projectsettings.ini": both}).versions == {"created": "9.1.2", "saved": "12.2.0"}
+    assert project(**{"projectsettings.ini": both}).missing_map == 0 and project().missing_map == 255
     assert project(**{"projectsettings.ini": settings("Creation", 2019, 3, 3)}).versions == {"created": "2019.3.3", "saved": None}  # as old ones
     assert project().versions == {"created": None, "saved": None}
 

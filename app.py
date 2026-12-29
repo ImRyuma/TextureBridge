@@ -2,6 +2,7 @@
 
 import ctypes
 import json
+import multiprocessing
 import os
 import shutil
 import subprocess
@@ -19,12 +20,14 @@ from webview.dom import DOMEventHandler
 import sbsar2tc
 import spp2tcraft
 import spp_offline
+import spp_presets
 
 IS_WINDOWS = sys.platform == "win32"
 # pywebview has no Windows engine for native ARM programs
 IS_QT = not IS_WINDOWS or sysconfig.get_platform() == "win-arm64"
 TEXTURECRAFT = r"C:\Program Files\TextureCraft\texturecraft.exe" if IS_WINDOWS else "texturecraft"
 LIBRARY = Path.home() / "Documents" / "TextureCraft" / "library"  # where TextureCraft's shelf looks
+PRESETS = {".sppr": "brush", ".spsm": "layers"}  # of Painter, which are read without it
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
 SETTINGS = Path(os.environ["APPDATA"] if IS_WINDOWS else os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "TextureBridge" / "settings.json"
 
@@ -118,6 +121,9 @@ class Api:
             self._tell("step", "READING")
             self._graphs = sbsar2tc.inspect(self._folder, path)
             return {"kind": "substance", "name": path.stem, "folder": str(LIBRARY), "graphs": self._graphs}
+        if path.suffix.lower() in PRESETS:
+            self._graphs = [{"name": path.stem, "source": str(path), "kind": PRESETS[path.suffix.lower()], "target": "tcmat", "inputs": [], "presets": [], "parameters": [], "twin": None}]
+            return {"kind": "substance", "name": path.stem, "folder": str(LIBRARY), "graphs": self._graphs}
         raise spp2tcraft.ConversionError("UNKNOWN_FILE")
 
     @answered
@@ -166,6 +172,15 @@ class Api:
         graph = self._graphs[index]
         output = free_path(Path(folder) / f"{graph['name']}.{'tcmat' if graph['target'] == 'tcmat' else 'tcmask'}")
         output.parent.mkdir(parents=True, exist_ok=True)
+        if graph["kind"] in PRESETS.values():
+            source = Path(graph["source"])
+            try:
+                if graph["kind"] == "layers":
+                    return {"output": str(output), "warnings": spp_presets.convert_material(source, output, int(size))}
+                loose = LIBRARY.parent / "brushes" if output.parent == LIBRARY else output.parent / f"{source.stem} brushes"
+                return {"output": str(output), "warnings": spp_presets.convert_brushes(source, output, loose)}
+            except spp2tcraft.ConversionError as error:
+                return {"error": str(error)}
         try:
             sbsar2tc.convert(self._folder, graph, values, preset or None, int(size), output)
         except spp2tcraft.ConversionError as error:  # an answer about this graph, the archive stays open
@@ -197,7 +212,7 @@ class Api:
             self._painter.wait()
 
     def choose_file(self):
-        types = ("Substance (*.spp;*.sbsar)",)
+        types = ("Substance (*.spp;*.sbsar;*.spsm;*.sppr)",)
         return (self._window.create_file_dialog(webview.FileDialog.OPEN, file_types=types) or [None])[0]
 
     def choose_folder(self, current):
@@ -255,4 +270,5 @@ def main():
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()  # the program is started again for each process of spp_apart.py
     main()

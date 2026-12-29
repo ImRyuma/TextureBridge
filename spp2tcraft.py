@@ -30,6 +30,7 @@ import imagecodecs
 import numpy as np
 
 import spp_stack
+from spp_file import SppError
 
 
 def find_painter():
@@ -101,6 +102,8 @@ MESH_MAPS = {
     "curvature": ("Curvature", "curvature", 1),
     "position": ("Position", "position", 3),
     "thickness": ("Thickness", "thickness", 1),
+    "height": ("Height", "height", 1),
+    "bent_normals": ("BentNormal", "bentNormal", 3),
 }
 # shortcut: mesh maps are stored as floats, 200 MB each at 4K; raise this if 2K masks look coarse
 MAX_MESH_MAP_SIZE = 2048
@@ -306,6 +309,10 @@ class ConversionError(Exception):
     pass
 
 
+# What a damaged or unexpected texture set can raise
+DAMAGES = SppError, ArithmeticError, LookupError, TypeError, ValueError, struct.error
+
+
 # --- Painter ---------------------------------------------------------------------------------
 
 
@@ -456,7 +463,7 @@ def encode_png(values, coverage):
 
 def uniform_value(values, coverage, kind):
     """The one value of a fully covered constant image, or None."""
-    if any((coverage[::step, ::step] != 65535).any() or (values[::step, ::step] != values[0, 0]).any() for step in (64, 1)):
+    if coverage[0, 0] != 65535 or not spp_stack.is_uniform(coverage) or not spp_stack.is_uniform(values):
         return None
     value = TABLES[kind][values[0, 0]].tolist()
     return value * 3 if len(value) == 1 else value
@@ -611,7 +618,7 @@ def height_detail(height, normal=None, tile_size=None):
         values[top:bottom] = found.clip(0, 1) * 65535 + 0.5
         coverage[top:bottom] = (np.abs(found[..., :2] - 0.5).max(-1) > 1 / 255) * 65535
 
-    with ThreadPoolExecutor(4) as pool:  # in bands, for the memory
+    with ThreadPoolExecutor(spp_stack.THREADS) as pool:  # in bands, for the memory
         list(pool.map(draw, range(0, rows, 256)))
     return values, coverage
 
@@ -737,7 +744,9 @@ class Converter:
         self.results = {}  # uid of a layer or effect -> "editable" or "pixels"
         self.layers, self.next_id, self.images, self.writes = {}, 1, 0, []
         self.warnings = []
+        self.beside = {}  # layer -> the hidden one above it that is nearly the same, live
         self.anchors = {}  # Painter anchor -> TextureCraft anchor
+        self.anchor_channels = {}  # Painter anchor -> the channels where it is right, when not all
 
     def new_id(self):
         self.next_id += 1
@@ -781,6 +790,9 @@ class Converter:
     def finish_writes(self):
         for write in self.writes:
             write.result()
+
+    def link_instances(self):
+        """Called once every texture set is converted: an instance can come before the layer it shows."""
 
     def finished(self, name, channel, kind):
         """A channel of a texture set as Painter shows it."""
@@ -881,6 +893,11 @@ class Converter:
         color = np.where(alpha > 1e-4, (result - (1 - alpha) * below) / np.maximum(alpha, 1e-4), result)
         return encode_values(color.clip(table[0], table[-1]).astype(np.float32), kind)
 
+    def blended_apart(self, uid, painter_id, kind, mode, values, coverage):
+        """The color a layer inside a folder that Painter composites apart shows in Normal mode, True when its own mode does the same,
+        or None when that is not known."""
+        return None
+
     def anchor_source(self, uid, layer, content):
         """Put a layer that only feeds an anchor in a folder that shows nothing: TextureCraft's anchors read the
         stack, not the layer, and record nothing of a layer whose channels are disabled."""
@@ -967,7 +984,8 @@ class Converter:
                     is_same = mode == folder_mode and mode in ADDITIVE_MODES | {"Normal"}
                     if not is_same and not (folder_mode == "Normal" and content[channel][1]):
                         unfaithful.add(channel)
-                content[channel] = (mode, is_full or (channel in content and content[channel][1]))
+                is_alone = channel not in content or content[channel][0] == mode
+                content[channel] = (mode if is_alone else "Mixed", is_full or (channel in content and content[channel][1]))
         unfaithful |= self.unsafe & folder_modes.keys()
         self.unsafe = outer | (self.unsafe - folder_modes.keys())
         return ids, content, unfaithful
@@ -1005,19 +1023,29 @@ class Converter:
                 mode = mode or (blend["mode"] if blend["mode"] != "Passthrough" else None)
                 if mode and mode != "Disable":
                     folder_modes[channel] = mode
+            apart = self.apart(uid, channels, folder_modes) if source["enabled"] else {}
+            folder_modes |= dict.fromkeys(apart, "Normal")
             anchors = dict(self.anchors)
             outer = self.mixed
             self.mixed = outer | {c for c, b in blends.items() if not covers_all or b != {"mode": "Passthrough", "opacity": 1}}
             children, content, unfaithful = self.convert_folder(source["layers"], channels, depth + 1, folder_modes)
             self.mixed = outer
-            if source["enabled"] and self.details[str(uid)].get("is_merged"):  # by effects on the folder itself
-                unfaithful = True
+            if source["enabled"]:
+                unfaithful = self.end_folder(uid, channels, children, blends, apart, unfaithful)
+                layer["channels"] = blends = {
+                    channel: {**blend, "mode": "Passthrough"} if channel in apart and unfaithful is not True and channel not in unfaithful else blend
+                    for channel, blend in blends.items()
+                }
             if unfaithful or not source["enabled"]:
                 self.anchors = anchors  # a hidden folder records nothing for the layers outside it
-            folder = {**layer, "kind": {"Group": {"children": children, "collapsed": False}}}
+            folder = {**layer, "kind": {"Group": {"children": children, "collapsed": source.get("collapsed", False)}}}
             if not unfaithful:
                 self.layers[layer_id] = folder
-                return [layer_id], visible({channel: is_full for channel, (_, is_full) in content.items() if channel in blends})
+                shown = visible({channel: is_full for channel, (_, is_full) in content.items() if channel in blends})
+                for channel, (mode, is_full) in shown.items():
+                    if mode == "Passthrough" and content[channel][0] == "Normal":
+                        shown[channel] = "Normal", is_full
+                return [layer_id], shown
             if unfaithful is not True and source["enabled"] and not self.reads_anchors(children, unfaithful):
                 # Only these channels are merged, the folder goes on showing the others
                 folder["channels"] = {channel: blend for channel, blend in blends.items() if channel not in unfaithful}
@@ -1044,6 +1072,18 @@ class Converter:
         ids, content = self.convert_content(source, layer, blends, channels, depth, inherited, visible)
         return [*placed, *ids], content
 
+    def live_fill(self, uid, layer, channels, images):
+        """Whether a layer could be made a fill with its images and their projection, which takes the file itself."""
+        return False
+
+    def apart(self, uid, channels, folder_modes):
+        """{channel: mode} of a folder that its last layer will give, see `end_folder`; its layers are then those of a Normal folder."""
+        return {}
+
+    def end_folder(self, uid, channels, children, blends, apart, unfaithful):
+        """Add to the layers of a folder what its effects and its modes `apart` do: the channels that only a merge can reproduce, or True for all."""
+        return True if self.details[str(uid)].get("is_merged") else unfaithful
+
     def exports_below(self, source):
         """Whether the export of a Passthrough layer holds what is below it."""
         return True
@@ -1056,6 +1096,17 @@ class Converter:
                 return True
         return False
 
+    def has_hidden(self, uid):
+        """Whether the content of a layer has something switched off, in any channel."""
+        return False
+
+    def live_content(self, source, layer, channels, images, recolored):
+        """Rebuild the content of a layer as effects, in `layer`: the ids of the layers it needs just under it, or None when it stays one image.
+
+        `recolored` are the channels with other colors than the content, see `blended`.
+        """
+        return None
+
     def convert_content(self, source, layer, blends, channels, depth, inherited, visible):
         """Finish a layer with what it shows by itself; the same result as `convert_layer`."""
         uid, layer_id = source["uid"], layer["id"]
@@ -1067,13 +1118,16 @@ class Converter:
             self.results[uid] = self.results[effects[0]["uid"]] = "editable"
             return [layer_id], visible({"BaseColor": True})
 
-        images, uniform = {}, {}
+        images, uniform, recolored = {}, {}, set()
         for painter_id, (channel, _, kind) in channels.items():
             if channel not in blends:
                 continue
             values, coverage = self.export(uid, painter_id, kind)
             if not coverage.any():
-                del blends[channel]
+                if not self.has_hidden(uid):
+                    del blends[channel]
+                elif blends[channel]["mode"] == "Passthrough":
+                    blends[channel]["mode"] = "Normal"
                 continue
             images[painter_id] = (values, coverage)
             uniform[channel] = uniform_value(values, coverage, kind)
@@ -1089,6 +1143,15 @@ class Converter:
             for painter_id, (values, coverage) in images.items():
                 channel, _, kind = channels[painter_id]
                 mode = inherited.get(channel, blends[channel]["mode"])
+                apart = self.blended_apart(uid, painter_id, kind, mode, values, coverage) if channel not in inherited else None
+                if apart is not None:
+                    if apart is not True:
+                        images[painter_id], uniform[channel] = (apart, coverage), None
+                        recolored.add(channel)
+                        blends[channel]["mode"] = "Normal"
+                    if channel in content:
+                        content[channel] = ("Normal", content[channel][1])  # as far as the folder is concerned
+                    continue
                 if not can_blend_differ(mode, kind):
                     continue
                 if channel in self.mixed:
@@ -1099,15 +1162,21 @@ class Converter:
                 blended = self.blended(uid, painter_id, kind, mode, values, coverage, source["hasMask"], blends[channel]["opacity"])
                 if blended is not None:
                     images[painter_id], uniform[channel] = (blended, coverage), None
+                    recolored.add(channel)
                     blends[channel]["mode"] = "Normal"
                     if channel in content:
                         content[channel] = ("Normal", content[channel][1])
 
         is_opaque = all((coverage == 65535).all() for _, coverage in images.values())  # TextureCraft ignores the transparency of an image
-        if uniform and None not in uniform.values():
+        below = self.live_content(source, layer, channels, images, recolored)
+        if below is not None:
+            layer_id = layer["id"]
+        elif uniform and None not in uniform.values():
             sources = {channel: {"Uniform": value} for channel, value in uniform.items()}
             layer["kind"] = {"Fill": {"sources": sources, "projection": UV_PROJECTION}}
-        elif details["is_plain_image"] and uid not in self.choices.frozen and not effects and not replaced and {channels[painter_id][2] for painter_id in images} == {"color"} and is_opaque:
+        elif not (effects or replaced or recolored or uid in self.choices.frozen) and self.live_fill(uid, layer, channels, images):
+            pass
+        elif details["is_plain_image"] and self.set_name not in self.details_of_tiles and uid not in self.choices.frozen and not effects and not replaced and {channels[painter_id][2] for painter_id in images} == {"color"} and is_opaque:
             sources = {}
             for painter_id, (values, coverage) in images.items():
                 channel, file_id, _ = channels[painter_id]
@@ -1126,7 +1195,7 @@ class Converter:
         if effects and effects[-1]["type"] == "AnchorPointEffect" and source["enabled"] and modes == {"Disable"} and not layer["mask"]:
             self.results[effects[-1]["uid"]] = "editable"
             return [self.anchor_source(effects[-1]["uid"], layer, list(uniform))], {}
-        return [layer_id], content
+        return [*(below or []), layer_id, *([self.beside[layer_id]] if layer_id in self.beside else [])], content
 
     def mesh_map_ids(self, name):
         return json.loads(painter("js", f"JSON.stringify(alg.mapexport.meshMapIdentifiers({json.dumps(name)}))"))
@@ -1214,7 +1283,7 @@ class Converter:
                 baked, file_id, comps = MESH_MAPS[map_name]
                 self.write(f"baked/{index}_{file_id}.bin", encode_mesh_map, image if comps == 3 else image[..., 0], comps)
                 texture_set["baked"].append(baked)
-        texture_set |= {"resolution": size, "uv_tiles": [1001 + u + 10 * v for v, u in sorted((v, u) for u, v in tiles)], "stack": [layer]}
+        texture_set |= {"resolution": size, "uv_tiles": udims(tiles), "stack": [layer]}
         self.detail_layer(texture_set, channels, lambda channel, kind: finished[channel], size)
 
     def default_roughness(self):
@@ -1228,7 +1297,7 @@ class Converter:
         }
         return layer_id
 
-    def channel_map(self, names):
+    def channel_map(self, names, labels):
         """Known channels by id; user channels (which may be renamed) take the free user slots."""
         user = iter(range(32))
         channels = {}
@@ -1237,13 +1306,54 @@ class Converter:
             if not known:
                 slot = next(user)
                 known = (f"User{slot}", f"user{slot}", "scalar")
-                if (became := f'channel "{name}" became User {slot}') not in self.warnings:
+                own, *part = name.split(" ")
+                label = " ".join([labels.get(own, own), *part])
+                if (became := f'channel "{label}" became User {slot}') not in self.warnings:
                     self.warnings.append(became)
             channels[name] = known
         return channels
 
+    def keeps_tiled_layers(self, name):
+        """Whether the layers of a texture set with UV tiles are converted: Painter exports no single one."""
+        return False
+
     def prepare(self, material):
         """Called before a texture set is converted."""
+
+    def convert_set(self, material, index, number):
+        """A texture set of the project file, from what `prepare` leaves of its layers."""
+        self.progress(f" {material['name']}")
+        self.set_name = material["name"]
+        if len(material["stacks"]) > 1:
+            self.warnings.append(f'"{material["name"]}": only the first of {len(material["stacks"])} layered stacks was converted')
+        self.prepare(material)
+        stack = material["stacks"][0]
+        channels = self.channel_map(stack["channels"], stack.get("labels", {}))
+        width, height = material["resolution"]
+        tiles = self.details_of_tiles.get(material["name"])
+        has_tiles = bool(tiles) and not self.keeps_tiled_layers(material["name"])
+        layers = [self.default_roughness()] if "roughness" in stack["channels"] and not has_tiles else []
+        if not has_tiles:
+            layers += self.convert_folder(stack["layers"], channels, 0, {})[0]
+        texture_set = {
+            "name": material["name"],
+            "material": index,
+            "resolution": width,
+            "channels": [[channel, FORMATS[kind]] for channel, _, kind in channels.values()],
+            "stack": layers,
+            "height_to_normal": "Sharp" if material.get("is_sharp", True) else "Smooth",
+            "height_strength": HEIGHT_STRENGTH,
+            "baked": [] if has_tiles else self.mesh_maps(material["name"], number, width, height),
+        }
+        if has_tiles:
+            self.merged_tiles(material["name"], number, channels, texture_set)
+        else:
+            if height != width and not tiles:
+                texture_set["resolution_height"] = height
+            if tiles:
+                texture_set |= {"resolution": tiles["size"], "uv_tiles": udims(tiles["tiles"])}
+            self.detail_layer(texture_set, channels, lambda channel, kind: self.finished(material["name"], channel, kind), tiles and tiles["size"])
+        return texture_set
 
     def convert(self, project, name):
         details, document = project
@@ -1261,39 +1371,21 @@ class Converter:
         wanted = indexes.keys() if self.choices.texture_sets is None else indexes.keys() & self.choices.texture_sets
         texture_sets = []
         for material in sorted((m for m in document["materials"] if m["name"] in wanted), key=lambda m: indexes[m["name"]]):
-            self.progress(f" {material['name']}")
-            self.set_name = material["name"]
-            if len(material["stacks"]) > 1:
-                self.warnings.append(f'"{material["name"]}": only the first of {len(material["stacks"])} layered stacks was converted')
-            self.prepare(material)
-            stack = material["stacks"][0]
-            channels = self.channel_map(stack["channels"])
-            width, height = material["resolution"]
-            has_tiles = material["name"] in self.details_of_tiles
-            layers = [self.default_roughness()] if "roughness" in stack["channels"] and not has_tiles else []
-            if not has_tiles:
-                layers += self.convert_folder(stack["layers"], channels, 0, {})[0]
-            texture_set = {
-                "name": material["name"],
-                "material": indexes[material["name"]],
-                "resolution": width,
-                "channels": [[channel, FORMATS[kind]] for channel, _, kind in channels.values()],
-                "stack": layers,
-                "height_to_normal": "Sharp" if material.get("is_sharp", True) else "Smooth",
-                "height_strength": HEIGHT_STRENGTH,
-                "baked": [] if has_tiles else self.mesh_maps(material["name"], len(texture_sets), width, height),
-            }
-            if has_tiles:
-                self.merged_tiles(material["name"], len(texture_sets), channels, texture_set)
-            else:
-                if height != width:
-                    texture_set["resolution_height"] = height
-                self.detail_layer(texture_set, channels, lambda channel, kind: self.finished(material["name"], channel, kind))
-            texture_sets.append(texture_set)
+            known, warned = set(self.layers), len(self.warnings)
+            try:
+                texture_sets.append(self.convert_set(material, indexes[material["name"]], len(texture_sets)))
+            except DAMAGES as error:  # the others are worth having
+                self.finish_writes()
+                self.layers = {layer_id: layer for layer_id, layer in self.layers.items() if layer_id in known}
+                self.above, self.mixed = [], set()
+                self.warnings[warned:] = [f'texture set "{material["name"]}" could not be converted: {error}']
+        if not texture_sets and wanted:
+            raise ConversionError(self.warnings[-1])
 
         for channel in sorted(self.unsafe):
             self.warnings.append(f'channel "{channel}": a blend mode inside a masked folder may look slightly different')
         self.finish_writes()
+        self.link_instances()
         size = sum(entry.file_size for entry in self.archive.infolist())
         if size > OPEN_LIMIT:
             self.warnings.append(f"the project takes {size / 2**30:.0f} GiB in memory: raise TextureCraft's open limit in its settings first")
@@ -1312,6 +1404,10 @@ class Converter:
         self.archive.writestr("project.json", json.dumps(project, ensure_ascii=False, indent=1))
         for effect in (e for layer in self.details.values() for e in layer["content_effects"] + layer["mask_effects"]):
             self.results.setdefault(effect["uid"], "pixels")
+
+
+def udims(tiles):
+    return sorted(1001 + u + 10 * v for u, v in tiles)
 
 
 def is_light_map(effects, depth, modes):
@@ -1353,6 +1449,7 @@ def forecast(project):
     when Painter does the conversion. Without Painter, `spp_offline.read_file` tells it for the effects of masks.
     """
     details, document = project
+    is_split = details.get("keeps_tiles", False)  # whether the layers over UV tiles stay apart; Painter always merges them
 
     def effect(found, place, is_top, is_light):
         fate = "pixels"
@@ -1363,7 +1460,8 @@ def forecast(project):
             fate = "test"
         return {**{key: found.get(key) for key in ("uid", "name", "type", "filter")}, "place": place, "fate": found.get("fate", fate), "painterFate": fate, "twin": TWINS.get(found.get("filter"))}
 
-    def layer(source, depth, merged):
+    def layer(source, depth, has_tiles):
+        merged = has_tiles and not is_split
         info = details["layers"][str(source["uid"])]
         modes = {blend_mode(blend["mode"]) for blend in document["modes"][str(source["uid"])].values()}
         is_light = is_light_map(info["content_effects"], depth, modes)
@@ -1383,11 +1481,19 @@ def forecast(project):
             kind = "image"
         else:
             kind = "paint" if info["node"] == "PaintLayerNode" else "texture"
+        if model := details["layers"].get(str(info.get("model"))):
+            kind = "color" if model["fill"] == "SourceUniformColor" else "image" if model["is_plain_image"] else "folder" if model["node"] == "GroupLayerNode" else kind
+        fates = {}
+        if "fate" in info and not merged:  # told by `spp_offline.read_file`
+            kind = {"SourceUniformColor": "color", "SourceBitmap": "image"}.get(info["fill"], kind)
+            fates = {"fate": info["fate"], "painterFate": "editable" if kind in ("folder", "light") else "pixels"}
         if merged:
             kind = "merged"
-            effects = [{**e, "fate": "pixels", "painterFate": "pixels"} for e in effects]
-        layers = [layer(child, depth + 1, merged) for child in reversed(source.get("layers") or [])]
-        return {"uid": source["uid"], "name": source["name"], "visible": source["enabled"], "kind": kind, "has_mask": source["hasMask"], "effects": effects, "layers": layers}
+        if has_tiles:
+            effects = [{**e, "fate": "pixels" if merged else e["fate"], "painterFate": "pixels"} for e in effects]
+            fates = fates and {**fates, "painterFate": "pixels"}
+        layers = [layer(child, depth + 1, has_tiles) for child in reversed(source.get("layers") or [])]
+        return {"uid": source["uid"], "name": source["name"], "visible": source["enabled"], "kind": kind, **fates, "has_mask": source["hasMask"], "effects": effects, "layers": layers}
 
     return [
         {"name": m["name"], "resolution": m["resolution"], "layers": [layer(child, 0, m["name"] in details["uv_tiles"]) for child in reversed(m["stacks"][0]["layers"])]}

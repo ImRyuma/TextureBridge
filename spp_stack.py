@@ -1,10 +1,21 @@
 """Composites Painter's layers the way Painter does, in numpy."""
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
+CORES = os.cpu_count() or 1  # large processors count each core twice, which makes nothing faster here
+THREADS = min(CORES, max(8, CORES // 2))
 BAND = 1 << 18  # values computed at once, which fit in the cache of a processor
+
+
+def is_uniform(part):
+    first = part[0, 0]
+    if not (part[::64, ::64] == first).all():
+        return False
+    with ThreadPoolExecutor(THREADS) as pool:
+        return all(pool.map(lambda start: (part[start : start + 256] == first).all(), range(0, len(part), 256)))
 
 
 def by_bands(function, *images):
@@ -28,7 +39,7 @@ def by_bands(function, *images):
                 image[start : start + step] = part
 
     put(0, first)
-    with ThreadPoolExecutor(4) as pool:
+    with ThreadPoolExecutor(THREADS) as pool:
         list(pool.map(lambda start: put(start, compute(start)), range(step, height, step)))
     return tuple(whole) if isinstance(first, tuple) else whole[0]
 

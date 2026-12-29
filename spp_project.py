@@ -80,6 +80,20 @@ def is_generator(action):
     return action[""] == "DataActionFill" and bool(action["tags"] & 4)
 
 
+def grid_of(material):
+    """(first column, highest row, columns, rows) of the UV tiles of a texture set, which its images hold side by side."""
+    if not material.get("useUVTiles"):
+        return 0, 0, 1, 1
+    across, up = zip(*(tile["indices"] for tile in material["uvTiles"]))
+    return min(across), max(up), max(across) - min(across) + 1, max(up) - min(up) + 1
+
+
+def tile_size(material):
+    """(width, height) of a UV tile, or of the texture set without. TextureCraft gets every tile at the size of the largest."""
+    sizes = [tile["resolutionLog2"] if tile["resolutionOverridden"] else material["resolutionLog2"] for tile in material["uvTiles"]] if material.get("useUVTiles") else []
+    return tuple(1 << max(lengths) for lengths in zip(*(sizes or [material["resolutionLog2"]])))
+
+
 def levels_of(levels):
     names = {"inputMinimum": "input_min", "inputMaximum": "input_max", "gamma": "gamma", "outputMinimum": "output_min", "outputMaximum": "output_max"}
     values = {name: levels[key][0] for key, name in names.items()}
@@ -174,6 +188,7 @@ def layer_details(layer):
             layer[""], "FillLayerNode" if is_own and actions["items"][0][""] == "DataActionFill" else "PaintLayerNode"
         ),
         "fill": fill_kind(layer) if is_own else None,
+        "model": layer.get("model"),  # of an instance
     }
 
 
@@ -185,8 +200,7 @@ def read_project(spp):
         name = material["sceneMaterialName"]
         details["materials"][name] = name
         if material["useUVTiles"]:
-            sizes = [max(tile["resolutionLog2"] if tile["resolutionOverridden"] else material["resolutionLog2"]) for tile in material["uvTiles"]]
-            details["uv_tiles"][name] = {"tiles": sorted(tile["indices"] for tile in material["uvTiles"]), "size": 1 << max(sizes)}
+            details["uv_tiles"][name] = {"tiles": sorted(tile["indices"] for tile in material["uvTiles"]), "size": max(tile_size(material))}
         stacks = []
         for stack in material["stacks"]:
             bits = [channel["type"] for channel in stack["channels"]]
@@ -202,9 +216,11 @@ def read_project(spp):
                 found = {"uid": layer["uid"], "name": layer["label"], "enabled": bool(layer["enabled"]), "hasMask": layer["maskActions"] is not None}
                 if is_folder(layer):
                     found["layers"] = [entry(child) for child in layer["subStack"]["items"]]
+                    found["collapsed"] = bool(layer.get("GUIcollapsedState"))
                 return found
 
-            stacks.append({"channels": [names[bit] for bit in sorted(bits)], "bits": sorted(bits), "layers": [entry(layer) for layer in stack["stack"]["items"]]})
+            labels = {names[channel["type"]]: channel["userName"] for channel in stack["channels"] if channel.get("userName")}
+            stacks.append({"channels": [names[bit] for bit in sorted(bits)], "bits": sorted(bits), "labels": labels, "layers": [entry(layer) for layer in stack["stack"]["items"]]})
         # Without the setting, a file is older than the sharp method
         is_sharp = material.get("height2NormalMethod") == 1
         document["materials"].append({"name": name, "resolution": [1 << size for size in material["resolutionLog2"]], "stacks": stacks, "is_sharp": is_sharp})

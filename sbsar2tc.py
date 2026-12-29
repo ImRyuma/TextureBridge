@@ -232,20 +232,21 @@ def export(folder, uid, channel, kind):
     return image
 
 
-def save(output, name, size, channels, layer, entries):
-    """Write a smart material or smart mask: a project without mesh that holds one layer."""
+def save(output, name, size, channels, layer, entries, root=None, mesh="builtin:none"):
+    """Write a smart material or smart mask: a project without mesh that holds one layer, or all those of the folder `root`, by id."""
     if output.exists():
         raise ConversionError(f"{output} already exists")
-    layer = {"id": 1, "name": name, "visible": True, "mask": None, **layer, "channels": {c: {"mode": "Normal", "opacity": 1.0} for c, _ in channels}}
-    texture_set = {"name": name, "material": 0, "resolution": size, "channels": channels, "stack": [1]}
+    if root is None:
+        layer = {1: {"id": 1, "name": name, "visible": True, "mask": None, **layer, "channels": {c: {"mode": "Normal", "opacity": 1.0} for c, _ in channels}}}
+    texture_set = {"name": name, "material": 0, "resolution": size, "channels": channels, "stack": [root or 1]}
     project = {
         "format_version": 3,
         "name": name,
-        "mesh": "builtin:none",
+        "mesh": mesh,
         "normal_format": "OpenGl",
         "texture_sets": [texture_set],
-        "layers": {1: layer},
-        "next_id": 100,
+        "layers": layer,
+        "next_id": max(100, *(layer_id + 100 for layer_id in layer)),
         "display": {},
     }
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:

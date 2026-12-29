@@ -97,15 +97,10 @@ EDGES, CAVITIES, DUAL, UNPROCESSED = range(1, 5)
 def curvature(p, maps):
     source, mode = maps("curvature"), p["curvature_mode"]
     x = np.float32(128 / 255)
-    for name, blurs in DETAILS.items():
+    for name in DETAILS:
         if not p[f"curvature_{name}"]:
             continue
-        detail = source
-        for radius, low in blurs:
-            detail = softened(detail, radius)
-            if low is not None:
-                detail = unit((detail - low) / (1 - 2 * low))
-        x = blend(x, detail, OVERLAY, p[f"curvature_{name}"])
+        x = blend(x, maps.detail(source, name), OVERLAY, p[f"curvature_{name}"])
     if np.ndim(x) == 0:
         x = np.full_like(source, x)
     if mode not in (EDGES, CAVITIES, DUAL, UNPROCESSED):
@@ -120,7 +115,7 @@ def brightened(x, p, name):
 
 
 def occlusion(p, maps):
-    return inverted(scan(softened(maps("ambient_occlusion"), p["ao_blur"]), p["ao_balance"], p["ao_contrast"]), p["ao_invert"])
+    return inverted(scan(maps.softened(maps("ambient_occlusion"), p["ao_blur"]), p["ao_balance"], p["ao_contrast"]), p["ao_invert"])
 
 
 def directions(p, maps, name, prefix):
@@ -138,12 +133,12 @@ def position(p, maps):
 
 
 def normals(p, maps):
-    x = softened(directions(p, maps, "world_space_normals", "ws"), p["ws_blur"])
+    x = maps.softened(directions(p, maps, "world_space_normals", "ws"), p["ws_blur"])
     return inverted(brightened(x, p, "ws"), p["ws_invert"])
 
 
 def thickness(p, maps):
-    return inverted(brightened(softened(maps("thickness"), p["thickness_blur"]), p, "thickness"), p["thickness_invert"])
+    return inverted(brightened(maps.softened(maps("thickness"), p["thickness_blur"]), p, "thickness"), p["thickness_invert"])
 
 
 def textured(x, p, maps, prefix, source):
@@ -173,9 +168,12 @@ def textured(x, p, maps, prefix, source):
     return blend(x, image, p[f"{prefix}_blendmode"], p[f"{prefix}_opacity"])
 
 
-def finished(x, p):
+NEUTRAL_LEVELS = {"global_invert": 0, "global_blur": 0.0, "global_balance": 0.5, "global_contrast": 0.0}
+
+
+def finished(x, p, maps):
     """What the generators named mg_* end with."""
-    return inverted(scan(softened(x, p["global_blur"]), p["global_balance"], p["global_contrast"]), p["global_invert"])
+    return inverted(scan(maps.softened(x, p["global_blur"]), p["global_balance"], p["global_contrast"]), p["global_invert"])
 
 
 def check_details(p, maps, is_shown=True):
@@ -190,7 +188,7 @@ def single(compute):
 
     def generate(p, maps):
         check_details(p, maps, p.get("visibleifMicro"))
-        return finished(textured(compute(p, maps), p, maps, "texture", "texture"), p)
+        return finished(textured(compute(p, maps), p, maps, "texture", "texture"), p, maps)
 
     return generate
 
@@ -203,7 +201,7 @@ def mask_editor(p, maps):
             x = blend(x, compute(p, maps), p.get(f"{prefix}_blendmode", 0), p[f"{prefix}_opacity"])
     for prefix, source in (("texture", "texture"), ("texture2", "texture_sec")):
         x = textured(x, p, maps, prefix, source)
-    return finished(x, p)
+    return finished(x, p, maps)
 
 
 def linear_gradient(p, maps):
@@ -219,7 +217,7 @@ def uv_border(p, maps):
     if height != width:
         raise Unsupported("distance in a texture set that is not square")
     x = np.where(is_empty, 0, nearness(is_empty, max(p["distance"] * width / 2, 1e-3), True))[..., None]
-    return inverted(scan(softened(x, 10 * p["Intensity"]), p["position"], p["contrast"]), p["invert"])
+    return inverted(scan(maps.softened(x, 10 * p["Intensity"]), p["position"], p["contrast"]), p["invert"])
 
 
 # Settings, in the order of the older mask editor below that has other names for them
@@ -298,18 +296,34 @@ class Maps:
                 raise Unsupported(f"generator without {name}")
         return self.kept[name]
 
+    softened = staticmethod(softened)
+
+    def detail(self, source, name):
+        """The curvature at one of its scales."""
+        for radius, low in DETAILS[name]:
+            source = self.softened(source, radius)
+            if low is not None:
+                source = unit((source - low) / (1 - 2 * low))
+        return source
+
     def is_plain(self, name):
         return self.sources.get(name, {}).get("") == "DataSourceUniform"
 
 
-def generated(procedural, size, read, mesh_mask=None):
-    """The mask of a generator, HxWx1; `mesh_mask()` gives where the mesh is in the texture set, as 0 and 1."""
+def known_settings(procedural):
+    """(what computes a generator, its settings under the names of its latest version)."""
     name, p = spp_project.substance_name(procedural), settings_of(procedural)
     compute, expected = GENERATORS[name]
     if name == "mg_mask_editor" and p.keys() == set(OLD_EDITOR):
         p = {new: p[old] for old, new in zip(OLD_EDITOR, EDITOR)}
     elif p.keys() != set(expected.split()):
         raise Unsupported(f"generator {name}")
+    return compute, p
+
+
+def generated(procedural, size, read, mesh_mask=None):
+    """The mask of a generator, HxWx1; `mesh_mask()` gives where the mesh is in the texture set, as 0 and 1."""
+    compute, p = known_settings(procedural)
     return np.broadcast_to(compute(p, Maps(procedural, size, read, mesh_mask)), (*size, 1)).astype(np.float32)
 
 
